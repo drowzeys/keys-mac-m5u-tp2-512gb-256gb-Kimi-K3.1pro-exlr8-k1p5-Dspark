@@ -58,17 +58,17 @@ const SlotState = struct {
     pending_abs_rows: u32 = 0,
 };
 
-// Measured 93-layer TP=2 (Mac A 512GB + Mac B 256GB, 4x TB5 MCDMA) forward latency by total rows (1..8 fast concurrent + q4_mma8 + routed_v path).
+// Measured 93-layer TP=2 (Mac A 512GB + Mac B 256GB, 4x TB5 MCDMA) forward latency by total rows (1..8 fast concurrent + int16 imad EXLR8 + templated shared_v + q4/q8_mma8 path).
 const verify_window: u32 = 8;
 const tp2_window_costs = [_]lanes.config.Cost{
-    .{ .width = 1, .ms = 54.0 },
-    .{ .width = 2, .ms = 85.5 },
-    .{ .width = 3, .ms = 102.5 },
-    .{ .width = 4, .ms = 116.5 },
-    .{ .width = 5, .ms = 137.5 },
-    .{ .width = 6, .ms = 154.0 },
-    .{ .width = 7, .ms = 170.0 },
-    .{ .width = 8, .ms = 186.0 },
+    .{ .width = 1, .ms = 51.7 },
+    .{ .width = 2, .ms = 72.5 },
+    .{ .width = 3, .ms = 97.5 },
+    .{ .width = 4, .ms = 112.0 },
+    .{ .width = 5, .ms = 129.5 },
+    .{ .width = 6, .ms = 141.0 },
+    .{ .width = 7, .ms = 156.5 },
+    .{ .width = 8, .ms = 171.0 },
 };
 
 const Exlr8Metal = struct {
@@ -158,7 +158,7 @@ const Exlr8Metal = struct {
             dspark_opt = try family.dspark.Dspark.load(gpa, io, device, queue, library, &exk, ddir, dir, &model.head.?, .{
                 .streams = streams,
                 .max_absorb_rows = gpu_rows,
-                .use_q8 = (envU32("KIMI_DSPARK_Q8") orelse 0) != 0,
+                .use_q8 = (envU32("KIMI_DSPARK_Q4") orelse 0) == 0,
             });
         };
         errdefer if (dspark_opt) |d| d.deinit();

@@ -19,7 +19,7 @@
 set -euo pipefail
 
 REPO_SLUG="drowzeys/keys-mac-m5u-tp2-512gb-256gb-Kimi-K3.1pro-exlr8-k1p5-Dspark"
-RELEASE_TAG="v1.0"
+RELEASE_TAG="v1.1"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 

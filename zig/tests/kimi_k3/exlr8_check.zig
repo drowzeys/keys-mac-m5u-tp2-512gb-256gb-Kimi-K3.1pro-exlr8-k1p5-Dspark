@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(gpa);
     defer gpa.free(args);
 
-    const model_dir = if (args.len > 1) args[1] else "./models/Kimi-K3.1-Pro-exlr8-k1p5";
+    const model_dir = if (args.len > 1) args[1] else "./Kimi-K3.1-Pro-exlr8-k1p5";
     const nlayers: u32 = if (args.len > 2) try std.fmt.parseInt(u32, args[2], 10) else 4;
     const profile93 = args.len > 3 and (std.mem.eql(u8, args[3], "profile93") or std.mem.eql(u8, args[3], "profile93_r1"));
     const prof_rank: u32 = if (args.len > 3 and std.mem.eql(u8, args[3], "profile93_r1")) 1 else 0;
@@ -227,11 +227,19 @@ pub fn main(init: std.process.Init) !void {
             fn f(x: @TypeOf(pctx), e: mtl.ComputeEncoder) void {
                 for (x.m.layers[0..x.m.ready]) |*l| switch (l.mlp) {
                     .moe => |*mo| {
-                        x.exk.preRot(e, x.sc.ref("lat"), mo.signs_in, .{ .buf = x.exsc.x_rot_lat }, x.exsc.xSumLat(), x.rows, x.L, x.L);
+                        if (x.rows <= 8) {
+                            x.exk.preRotH(e, x.sc.ref("lat"), mo.signs_in, .{ .buf = x.exsc.x_rot_lat }, x.exsc.xSumLat(), x.rows, x.L, x.L);
+                        } else {
+                            x.exk.preRot(e, x.sc.ref("lat"), mo.signs_in, .{ .buf = x.exsc.x_rot_lat }, x.exsc.xSumLat(), x.rows, x.L, x.L);
+                        }
                         x.exk.routedCombine(e, .{ .buf = x.exsc.z_out }, x.sc.ref("where"), x.sc.ref("tids"), x.sc.ref("tw"), mo.down_sv, mo.signs_out, x.exsc.actSum(), x.sc.ref("ysum"), false, x.rows, x.L, x.c.topk, x.L, x.m.slice.owned());
                         if (x.m.runs_shared) {
                             const sa: k3.exlr8_kernels.Exlr8SharedArgs = .{ .H = x.H, .I = x.c.shared_inter, .rows = x.rows, .y_stride = x.H, .beta = x.c.situ_beta, .lin = x.c.situ_linear };
-                            x.exk.preRot(e, x.sc.ref("xin"), mo.sh_signs_in, .{ .buf = x.exsc.x_rot_sh }, x.exsc.xSumSh(), x.rows, x.H, x.H);
+                            if (x.rows <= 8) {
+                                x.exk.preRotH(e, x.sc.ref("xin"), mo.sh_signs_in, .{ .buf = x.exsc.x_rot_sh }, x.exsc.xSumSh(), x.rows, x.H, x.H);
+                            } else {
+                                x.exk.preRot(e, x.sc.ref("xin"), mo.sh_signs_in, .{ .buf = x.exsc.x_rot_sh }, x.exsc.xSumSh(), x.rows, x.H, x.H);
+                            }
                             if (x.rows == 1) {
                                 x.exk.sharedGu(e, .{ .buf = x.exsc.x_rot_sh }, mo.sh_gate_t, mo.sh_up_t, mo.sh_gate_su, mo.sh_gate_svh, mo.sh_up_su, mo.sh_up_svh, mo.sh_down_suh, .{ .buf = x.exsc.part }, x.exsc.xSumSh(), .{ .buf = x.exsc.sh_act_rot }, x.exsc.shActSum(), sa);
                                 x.exk.sharedDown(e, .{ .buf = x.exsc.sh_act_rot }, mo.sh_down_t, mo.sh_down_sv, mo.sh_signs_out, .{ .buf = x.exsc.part }, x.exsc.shActSum(), x.sc.ref("sh"), false, sa);
@@ -356,7 +364,7 @@ pub fn main(init: std.process.Init) !void {
                 .beta = c.situ_beta,
                 .lin = c.situ_linear,
             };
-            exk.preRot(e, sc.ref("lat"), mo.signs_in, .{ .buf = exsc.x_rot_lat }, exsc.xSumLat(), 1, c.latent, c.latent);
+            exk.preRotH(e, sc.ref("lat"), mo.signs_in, .{ .buf = exsc.x_rot_lat }, exsc.xSumLat(), 1, c.latent, c.latent);
             exk.routedGu(e, .{ .buf = exsc.x_rot_lat }, mo.gate_t, mo.up_t, mo.gate_su, mo.gate_svh, mo.up_su, mo.up_svh, mo.down_suh, sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), .{ .buf = exsc.part }, exsc.xSumLat(), .{ .buf = exsc.act_rot }, exsc.actSum(), false, c.topk, rargs);
             exk.routedDown(e, .{ .buf = exsc.act_rot }, mo.down_t, sc.ref("slots"), sc.ref("nslots"), .{ .buf = exsc.z_out }, false, c.topk, rargs);
             exk.routedCombine(e, .{ .buf = exsc.z_out }, sc.ref("where"), sc.ref("tids"), sc.ref("tw"), mo.down_sv, mo.signs_out, exsc.actSum(), sc.ref("ysum"), false, 1, c.latent, c.topk, c.latent, mq8.slice.owned());
@@ -369,7 +377,7 @@ pub fn main(init: std.process.Init) !void {
                 .beta = c.situ_beta,
                 .lin = c.situ_linear,
             };
-            exk.preRot(e, sc.ref("xin"), mo.sh_signs_in, .{ .buf = exsc.x_rot_sh }, exsc.xSumSh(), 1, c.hidden, c.hidden);
+            exk.preRotH(e, sc.ref("xin"), mo.sh_signs_in, .{ .buf = exsc.x_rot_sh }, exsc.xSumSh(), 1, c.hidden, c.hidden);
             exk.sharedGu(e, .{ .buf = exsc.x_rot_sh }, mo.sh_gate_t, mo.sh_up_t, mo.sh_gate_su, mo.sh_gate_svh, mo.sh_up_su, mo.sh_up_svh, mo.sh_down_suh, .{ .buf = exsc.part }, exsc.xSumSh(), .{ .buf = exsc.sh_act_rot }, exsc.shActSum(), sargs);
             exk.sharedDown(e, .{ .buf = exsc.sh_act_rot }, mo.sh_down_t, mo.sh_down_sv, mo.sh_signs_out, .{ .buf = exsc.part }, exsc.shActSum(), sc.ref("sh"), false, sargs);
             e.end();
@@ -422,7 +430,7 @@ pub fn main(init: std.process.Init) !void {
             for (0..nrep) |_| {
                 k.plan(e, sc.ref("tids"), sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), sc.ref("where"), .{ .pairs = c.topk, .experts = c.experts, .first = 0, .last = c.experts });
                 const rargs: k3.exlr8_kernels.Exlr8RoutedArgs = .{ .H = c.latent, .I_total = c.moe_inter, .owned_halves = mq8.slice.owned(), .half_offset = mq8.slice.half_lo, .topk = c.topk, .rows = 1, .beta = c.situ_beta, .lin = c.situ_linear };
-                exk.preRot(e, sc.ref("lat"), mo.signs_in, .{ .buf = exsc.x_rot_lat }, exsc.xSumLat(), 1, c.latent, c.latent);
+                exk.preRotH(e, sc.ref("lat"), mo.signs_in, .{ .buf = exsc.x_rot_lat }, exsc.xSumLat(), 1, c.latent, c.latent);
                 exk.routedGu(e, .{ .buf = exsc.x_rot_lat }, mo.gate_t, mo.up_t, mo.gate_su, mo.gate_svh, mo.up_su, mo.up_svh, mo.down_suh, sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), .{ .buf = exsc.part }, exsc.xSumLat(), .{ .buf = exsc.act_rot }, exsc.actSum(), false, c.topk, rargs);
                 exk.routedDown(e, .{ .buf = exsc.act_rot }, mo.down_t, sc.ref("slots"), sc.ref("nslots"), .{ .buf = exsc.z_out }, false, c.topk, rargs);
                 exk.routedCombine(e, .{ .buf = exsc.z_out }, sc.ref("where"), sc.ref("tids"), sc.ref("tw"), mo.down_sv, mo.signs_out, exsc.actSum(), sc.ref("ysum"), false, 1, c.latent, c.topk, c.latent, mq8.slice.owned());
@@ -438,7 +446,7 @@ pub fn main(init: std.process.Init) !void {
             const e = cb.compute(.serial);
             for (0..nrep) |_| {
                 const sargs: k3.exlr8_kernels.Exlr8SharedArgs = .{ .H = c.hidden, .I = c.shared_inter, .rows = 1, .y_stride = c.hidden, .beta = c.situ_beta, .lin = c.situ_linear };
-                exk.preRot(e, sc.ref("xin"), mo.sh_signs_in, .{ .buf = exsc.x_rot_sh }, exsc.xSumSh(), 1, c.hidden, c.hidden);
+                exk.preRotH(e, sc.ref("xin"), mo.sh_signs_in, .{ .buf = exsc.x_rot_sh }, exsc.xSumSh(), 1, c.hidden, c.hidden);
                 exk.sharedGu(e, .{ .buf = exsc.x_rot_sh }, mo.sh_gate_t, mo.sh_up_t, mo.sh_gate_su, mo.sh_gate_svh, mo.sh_up_su, mo.sh_up_svh, mo.sh_down_suh, .{ .buf = exsc.part }, exsc.xSumSh(), .{ .buf = exsc.sh_act_rot }, exsc.shActSum(), sargs);
                 exk.sharedDown(e, .{ .buf = exsc.sh_act_rot }, mo.sh_down_t, mo.sh_down_sv, mo.sh_signs_out, .{ .buf = exsc.part }, exsc.shActSum(), sc.ref("sh"), false, sargs);
             }

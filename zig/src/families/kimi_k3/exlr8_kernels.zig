@@ -65,6 +65,7 @@ fn bind(e: mtl.ComputeEncoder, refs: anytype) void {
 
 pub const Exlr8Kernels = struct {
     pre_rot: mtl.Pipeline,
+    pre_rot_h: mtl.Pipeline,
     routed_gu_r1_part: mtl.Pipeline,
     routed_gu_r1_epi: mtl.Pipeline,
     routed_gu_v_part: mtl.Pipeline,
@@ -76,13 +77,13 @@ pub const Exlr8Kernels = struct {
     routed_combine_f32: mtl.Pipeline,
     shared_gu_r1_part: mtl.Pipeline,
     shared_gu_r1_epi: mtl.Pipeline,
-    shared_gu_v_part: mtl.Pipeline,
+    shared_gu_v_part: [3]mtl.Pipeline,
     shared_gu_v_epi: mtl.Pipeline,
     shared_gu_r4: mtl.Pipeline,
     shared_down_r1_part: mtl.Pipeline,
     shared_down_bf16_r1_epi: mtl.Pipeline,
     shared_down_f32_r1_epi: mtl.Pipeline,
-    shared_down_v_part: mtl.Pipeline,
+    shared_down_v_part: [3]mtl.Pipeline,
     shared_down_bf16_v_epi: mtl.Pipeline,
     shared_down_f32_v_epi: mtl.Pipeline,
     shared_down_bf16_r4: mtl.Pipeline,
@@ -98,6 +99,8 @@ pub const Exlr8Kernels = struct {
     q8_rows_small_f32: [4]mtl.Pipeline,
     q8_glu: [4]mtl.Pipeline,
     q8_slice_mma: mtl.Pipeline,
+    q8_rows_mma8_bf16: mtl.Pipeline,
+    q8_rows_mma8_f32: mtl.Pipeline,
     q4_quantize: mtl.Pipeline,
     q4_rows_bf16: [4]mtl.Pipeline,
     q4_rows_f32: [4]mtl.Pipeline,
@@ -121,12 +124,15 @@ pub const Exlr8Kernels = struct {
     mla_uv_r4: mtl.Pipeline,
     mla_uv_r8: mtl.Pipeline,
     router_plan_r1: mtl.Pipeline,
+    router_plan_v: mtl.Pipeline,
     route_topk_fast: mtl.Pipeline,
     router_plan_many: mtl.Pipeline,
+    res_norm_tap: mtl.Pipeline,
 
     pub fn init(device: mtl.Device, lib: mtl.Library) !Exlr8Kernels {
         var k: Exlr8Kernels = undefined;
         k.pre_rot = try mtl.Pipeline.init(device, lib, "k3_exlr8_pre_rot", false);
+        k.pre_rot_h = try mtl.Pipeline.init(device, lib, "k3_exlr8_pre_rot_h", false);
         k.routed_gu_r1_part = try mtl.Pipeline.init(device, lib, "k3_exlr8_routed_gu_r1_part", false);
         k.routed_gu_r1_epi = try mtl.Pipeline.init(device, lib, "k3_exlr8_routed_gu_r1_epi", false);
         k.routed_gu_v_part = try mtl.Pipeline.init(device, lib, "k3_exlr8_routed_gu_v_part", false);
@@ -137,13 +143,16 @@ pub const Exlr8Kernels = struct {
         k.routed_combine_f32 = try mtl.Pipeline.init(device, lib, "k3_exlr8_routed_combine_f32", false);
         k.shared_gu_r1_part = try mtl.Pipeline.init(device, lib, "k3_exlr8_shared_gu_r1_part", false);
         k.shared_gu_r1_epi = try mtl.Pipeline.init(device, lib, "k3_exlr8_shared_gu_r1_epi", false);
-        k.shared_gu_v_part = try mtl.Pipeline.init(device, lib, "k3_exlr8_shared_gu_v_part", false);
+        for ([_]u32{ 2, 4, 8 }, 0..) |nr, i| {
+            var buf: [48]u8 = undefined;
+            k.shared_gu_v_part[i] = try mtl.Pipeline.init(device, lib, try std.fmt.bufPrint(&buf, "k3_exlr8_shared_gu_v_part_r{d}", .{nr}), false);
+            k.shared_down_v_part[i] = try mtl.Pipeline.init(device, lib, try std.fmt.bufPrint(&buf, "k3_exlr8_shared_down_v_part_r{d}", .{nr}), false);
+        }
         k.shared_gu_v_epi = try mtl.Pipeline.init(device, lib, "k3_exlr8_shared_gu_v_epi", false);
         k.shared_gu_r4 = try mtl.Pipeline.init(device, lib, "k3_exlr8_shared_gu_r4", false);
         k.shared_down_r1_part = try mtl.Pipeline.init(device, lib, "k3_exlr8_shared_down_r1_part", false);
         k.shared_down_bf16_r1_epi = try mtl.Pipeline.init(device, lib, "k3_exlr8_shared_down_bf16_r1_epi", false);
         k.shared_down_f32_r1_epi = try mtl.Pipeline.init(device, lib, "k3_exlr8_shared_down_f32_r1_epi", false);
-        k.shared_down_v_part = try mtl.Pipeline.init(device, lib, "k3_exlr8_shared_down_v_part", false);
         k.shared_down_bf16_v_epi = try mtl.Pipeline.init(device, lib, "k3_exlr8_shared_down_bf16_v_epi", false);
         k.shared_down_f32_v_epi = try mtl.Pipeline.init(device, lib, "k3_exlr8_shared_down_f32_v_epi", false);
         k.shared_down_bf16_r4 = try mtl.Pipeline.init(device, lib, "k3_exlr8_shared_down_bf16_r4", false);
@@ -154,6 +163,8 @@ pub const Exlr8Kernels = struct {
         k.pair_gather_bf16 = try mtl.Pipeline.init(device, lib, "k3_pair_gather_bf16", false);
         k.q8_quantize = try mtl.Pipeline.init(device, lib, "k3_q8_quantize", false);
         k.q8_slice_mma = try mtl.Pipeline.init(device, lib, "k3_q8_slice_mma", false);
+        k.q8_rows_mma8_bf16 = try mtl.Pipeline.init(device, lib, "k3_q8_rows_mma8_bf16", false);
+        k.q8_rows_mma8_f32 = try mtl.Pipeline.init(device, lib, "k3_q8_rows_mma8_f32", false);
         k.q4_quantize = try mtl.Pipeline.init(device, lib, "k3_q4_quantize", false);
         k.q4_slice_mma = try mtl.Pipeline.init(device, lib, "k3_q4_slice_mma", false);
         k.q4_rows_mma8_bf16 = try mtl.Pipeline.init(device, lib, "k3_q4_rows_mma8_bf16", false);
@@ -172,8 +183,10 @@ pub const Exlr8Kernels = struct {
         k.mla_uv_r4 = try mtl.Pipeline.init(device, lib, "k3_mla_uv_r4", false);
         k.mla_uv_r8 = try mtl.Pipeline.init(device, lib, "k3_mla_uv_r8", false);
         k.router_plan_r1 = try mtl.Pipeline.init(device, lib, "k3_router_plan_r1", false);
+        k.router_plan_v = try mtl.Pipeline.init(device, lib, "k3_router_plan_v", false);
         k.route_topk_fast = try mtl.Pipeline.init(device, lib, "k3_route_topk_fast", false);
         k.router_plan_many = try mtl.Pipeline.init(device, lib, "k3_router_plan_many", false);
+        k.res_norm_tap = try mtl.Pipeline.init(device, lib, "k3_res_norm_tap", false);
         for ([_]u32{ 1, 4 }, 0..) |rp, i| {
             var buf: [48]u8 = undefined;
             k.routed_down[i] = try mtl.Pipeline.init(device, lib, try std.fmt.bufPrint(&buf, "k3_exlr8_routed_down_r{d}", .{rp}), false);
@@ -196,6 +209,7 @@ pub const Exlr8Kernels = struct {
 
     pub fn deinit(k: *Exlr8Kernels) void {
         k.pre_rot.deinit();
+        k.pre_rot_h.deinit();
         k.routed_gu_r1_part.deinit();
         k.routed_gu_r1_epi.deinit();
         k.routed_gu_v_part.deinit();
@@ -206,13 +220,13 @@ pub const Exlr8Kernels = struct {
         k.routed_combine_f32.deinit();
         k.shared_gu_r1_part.deinit();
         k.shared_gu_r1_epi.deinit();
-        k.shared_gu_v_part.deinit();
+        for (&k.shared_gu_v_part) |*p| p.deinit();
         k.shared_gu_v_epi.deinit();
         k.shared_gu_r4.deinit();
         k.shared_down_r1_part.deinit();
         k.shared_down_bf16_r1_epi.deinit();
         k.shared_down_f32_r1_epi.deinit();
-        k.shared_down_v_part.deinit();
+        for (&k.shared_down_v_part) |*p| p.deinit();
         k.shared_down_bf16_v_epi.deinit();
         k.shared_down_f32_v_epi.deinit();
         k.shared_down_bf16_r4.deinit();
@@ -223,6 +237,8 @@ pub const Exlr8Kernels = struct {
         k.pair_gather_bf16.deinit();
         k.q8_quantize.deinit();
         k.q8_slice_mma.deinit();
+        k.q8_rows_mma8_bf16.deinit();
+        k.q8_rows_mma8_f32.deinit();
         k.q4_quantize.deinit();
         k.q4_slice_mma.deinit();
         k.q4_rows_mma8_bf16.deinit();
@@ -241,8 +257,10 @@ pub const Exlr8Kernels = struct {
         k.mla_uv_r4.deinit();
         k.mla_uv_r8.deinit();
         k.router_plan_r1.deinit();
+        k.router_plan_v.deinit();
         k.route_topk_fast.deinit();
         k.router_plan_many.deinit();
+        k.res_norm_tap.deinit();
         for (&k.routed_down) |*p| p.deinit();
         for (&k.q8_rows_bf16) |*p| p.deinit();
         for (&k.q8_rows_f32) |*p| p.deinit();
@@ -259,6 +277,13 @@ pub const Exlr8Kernels = struct {
     pub fn preRot(k: *const Exlr8Kernels, e: mtl.ComputeEncoder, x: Ref, signs_in: Ref, x_rot: Ref, x_sum: Ref, rows: u32, H: u32, stride: u32) void {
         e.setPipeline(k.pre_rot);
         bind(e, .{ x, signs_in, x_rot, x_sum });
+        e.setValue([2]u32{ H, stride }, 4);
+        e.dispatchGroups(mtl.Size.of(H / 128, rows, 1), mtl.Size.of(32, 1, 1));
+    }
+
+    pub fn preRotH(k: *const Exlr8Kernels, e: mtl.ComputeEncoder, x: Ref, signs_in: Ref, x_rot_h: Ref, x_sum: Ref, rows: u32, H: u32, stride: u32) void {
+        e.setPipeline(k.pre_rot_h);
+        bind(e, .{ x, signs_in, x_rot_h, x_sum });
         e.setValue([2]u32{ H, stride }, 4);
         e.dispatchGroups(mtl.Size.of(H / 128, rows, 1), mtl.Size.of(32, 1, 1));
     }
@@ -421,7 +446,8 @@ pub const Exlr8Kernels = struct {
     }
 
     pub fn sharedGuVerifyPart(k: *const Exlr8Kernels, e: mtl.ComputeEncoder, x_rot: Ref, gate_t: Ref, up_t: Ref, gate_su: Ref, up_su: Ref, part: Ref, a: Exlr8SharedArgs) void {
-        e.setPipeline(k.shared_gu_v_part);
+        const idx: usize = if (a.rows <= 2) 0 else if (a.rows <= 4) 1 else 2;
+        e.setPipeline(k.shared_gu_v_part[idx]);
         bind(e, .{ x_rot, gate_t, up_t, gate_su, up_su, part });
         e.setValue(a, 6);
         e.dispatchGroups(mtl.Size.of(a.I / 128, 8, 2), mtl.Size.of(128, 1, 1));
@@ -435,7 +461,8 @@ pub const Exlr8Kernels = struct {
     }
 
     pub fn sharedDownVerifyPart(k: *const Exlr8Kernels, e: mtl.ComputeEncoder, act_rot: Ref, down_t: Ref, part: Ref, a: Exlr8SharedArgs) void {
-        e.setPipeline(k.shared_down_v_part);
+        const idx: usize = if (a.rows <= 2) 0 else if (a.rows <= 4) 1 else 2;
+        e.setPipeline(k.shared_down_v_part[idx]);
         bind(e, .{ act_rot, down_t, part });
         e.setValue(a, 3);
         e.dispatchGroups(mtl.Size.of(a.H / 128, 8, 1), mtl.Size.of(128, 1, 1));
@@ -575,6 +602,13 @@ pub const Exlr8Kernels = struct {
             e.dispatchGroups(mtl.Size.of(a.N, 1, 1), mtl.Size.of(256, 1, 1));
             return;
         }
+        if (a.rows >= 3 and a.rows <= 8 and a.K % 256 == 0 and a.x_stride % 8 == 0) {
+            e.setPipeline(if (f32_out) k.q8_rows_mma8_f32 else k.q8_rows_mma8_bf16);
+            bind(e, .{ x, wq, ws, y });
+            e.setValue(a, 4);
+            e.dispatchGroups(mtl.Size.of((a.N + 15) / 16, 1, 1), mtl.Size.of(128, 1, 1));
+            return;
+        }
         e.setPipeline(if (f32_out) k.q8_rows_f32[rowBlock(a.rows)] else k.q8_rows_bf16[rowBlock(a.rows)]);
         bind(e, .{ x, wq, ws, y });
         e.setValue(a, 4);
@@ -644,7 +678,7 @@ pub const Exlr8Kernels = struct {
         if (a.rows >= kernels.mma_rows and a.K % 256 == 0 and a.N % 64 == 0) {
             return k.q4Sliced(base, e, x, wq, ws, null, null, y, part, f32_out, a);
         }
-        if (a.rows >= 2 and a.rows <= 8 and a.K % 512 == 0 and a.x_stride % 8 == 0) {
+        if (a.rows >= 3 and a.rows <= 8 and a.K % 512 == 0 and a.x_stride % 8 == 0) {
             e.setPipeline(if (f32_out) k.q4_rows_mma8_f32 else k.q4_rows_mma8_bf16);
             bind(e, .{ x, wq, ws, y });
             e.setValue(a, 4);
@@ -660,7 +694,7 @@ pub const Exlr8Kernels = struct {
     pub fn q4RowsAdd(k: *const Exlr8Kernels, e: mtl.ComputeEncoder, x: Ref, wq: Ref, ws: Ref, add: Ref, y: Ref, args: Q8RowsArgs) void {
         var a = args;
         if (a.w_stride == 0) a.w_stride = a.K;
-        if (a.rows >= 2 and a.rows <= 8 and a.K % 512 == 0 and a.x_stride % 8 == 0) {
+        if (a.rows >= 3 and a.rows <= 8 and a.K % 512 == 0 and a.x_stride % 8 == 0) {
             e.setPipeline(k.q4_rows_add_mma8);
             bind(e, .{ x, wq, ws, add, y });
             e.setValue(a, 5);
@@ -691,7 +725,7 @@ pub const Exlr8Kernels = struct {
     ) void {
         var a = args;
         if (a.w_stride == 0) a.w_stride = a.K;
-        if (a.rows >= 2 and a.rows <= 8 and a.K % 512 == 0 and a.x_stride % 8 == 0) {
+        if (a.rows >= 3 and a.rows <= 8 and a.K % 512 == 0 and a.x_stride % 8 == 0) {
             e.setPipeline(k.q4_qkvg_mma8);
             bind(e, .{ x, qq, qs, kq, ks, vq, vs, gq, gs, proj, gout });
             e.setValue(a, 11);
@@ -871,6 +905,13 @@ pub const Exlr8Kernels = struct {
         e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(256, 1, 1));
     }
 
+    pub fn routerPlanV(k: *const Exlr8Kernels, e: mtl.ComputeEncoder, logits: Ref, bias: Ref, ids: Ref, weights: Ref, slots: Ref, nslots: Ref, pairs: Ref, where: Ref, experts: u32, topk: u32, rows: u32) void {
+        e.setPipeline(k.router_plan_v);
+        bind(e, .{ logits, bias, ids, weights, slots, nslots, pairs, where });
+        e.setValue([4]u32{ experts, topk, rows, 0 }, 8);
+        e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(256, 1, 1));
+    }
+
     pub fn routeTopkFast(k: *const Exlr8Kernels, e: mtl.ComputeEncoder, logits: Ref, bias: Ref, ids: Ref, weights: Ref, rows: u32, a: kernels.RouteArgs) void {
         e.setPipeline(k.route_topk_fast);
         bind(e, .{ logits, bias, ids, weights });
@@ -883,5 +924,27 @@ pub const Exlr8Kernels = struct {
         bind(e, .{ ids, slots, nslots, pairs, where });
         e.setValue([4]u32{ experts, topk, rows, 0 }, 5);
         e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(128, 1, 1));
+    }
+
+    pub fn resNormTap(
+        k: *const Exlr8Kernels,
+        e: mtl.ComputeEncoder,
+        prefix: Ref,
+        delta: Ref,
+        blocks_buf: Ref,
+        w_norm: Ref,
+        w_proj: Ref,
+        w_out: Ref,
+        out: Ref,
+        tap_out: Ref,
+        a: kernels.ResArgs,
+        tap_idx: u32,
+        num_taps: u32,
+    ) void {
+        e.setPipeline(k.res_norm_tap);
+        bind(e, .{ prefix, delta, blocks_buf, w_norm, w_proj, w_out, out, tap_out });
+        e.setValue(a, 8);
+        e.setValue([2]u32{ tap_idx, num_taps }, 9);
+        e.dispatchGroups(mtl.Size.of(a.rows, 1, 1), mtl.Size.of(512, 1, 1));
     }
 };

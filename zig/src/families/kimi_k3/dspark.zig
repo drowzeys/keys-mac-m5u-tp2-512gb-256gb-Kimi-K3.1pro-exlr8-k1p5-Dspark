@@ -308,7 +308,7 @@ pub const SampleOpts = struct {
 pub const LoadOptions = struct {
     streams: u32 = 1,
     max_absorb_rows: u32 = 128,
-    use_q8: bool = false, // default: Q4-g64 for 5 layers + lm_head, Q8 for fc (~2.45 GiB total)
+    use_q8: bool = true, // default: Q8 for fc + 5 Qwen3 layers (+0.96 GiB, +0.43 AL on prose!), Q4 for local lm_head (~3.22 GiB total)
     is_causal_override: ?bool = null,
 };
 
@@ -550,7 +550,13 @@ pub const Dspark = struct {
         errdefer d.norm.deinit();
         d.weight_bytes += d.fc.bytes() + d.hidden_norm.length() + d.norm.length();
 
-        // 2. Load 5 Qwen3 layers (Q4-g64 by default, or Q8 if opts.use_q8)
+        // 2. Load 5 Qwen3 layers (Q8 by default for high prose AL; set KIMI_DSPARK_Q4=1 to drop to Q4)
+        const layer_q8 = if (std.c.getenv("KIMI_DSPARK_Q4")) |v|
+            !std.mem.eql(u8, std.mem.span(v), "1")
+        else if (std.c.getenv("KIMI_DSPARK_Q8")) |v|
+            std.mem.eql(u8, std.mem.span(v), "1")
+        else
+            opts.use_q8;
         var loaded_layers: usize = 0;
         errdefer for (0..loaded_layers) |li| if (d.layers[li]) |lw| lw.deinit();
         for (0..c.num_layers) |li| {
@@ -560,13 +566,13 @@ pub const Dspark = struct {
                 .post_norm = try loadVec(device, fd, &entries, try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_layernorm.weight", .{li})),
                 .q_norm = try loadVec(device, fd, &entries, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_norm.weight", .{li})),
                 .k_norm = try loadVec(device, fd, &entries, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_norm.weight", .{li})),
-                .q_proj = try quantizeMat(device, queue, exk, fd, &entries, stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_proj.weight", .{li}), c.qDim(), H, opts.use_q8),
-                .k_proj = try quantizeMat(device, queue, exk, fd, &entries, stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_proj.weight", .{li}), c.kvDim(), H, opts.use_q8),
-                .v_proj = try quantizeMat(device, queue, exk, fd, &entries, stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.v_proj.weight", .{li}), c.kvDim(), H, opts.use_q8),
-                .o_proj = try quantizeMat(device, queue, exk, fd, &entries, stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.o_proj.weight", .{li}), H, c.qDim(), opts.use_q8),
-                .gate_proj = try quantizeMat(device, queue, exk, fd, &entries, stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.gate_proj.weight", .{li}), c.inter, H, opts.use_q8),
-                .up_proj = try quantizeMat(device, queue, exk, fd, &entries, stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.up_proj.weight", .{li}), c.inter, H, opts.use_q8),
-                .down_proj = try quantizeMat(device, queue, exk, fd, &entries, stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.down_proj.weight", .{li}), H, c.inter, opts.use_q8),
+                .q_proj = try quantizeMat(device, queue, exk, fd, &entries, stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_proj.weight", .{li}), c.qDim(), H, layer_q8),
+                .k_proj = try quantizeMat(device, queue, exk, fd, &entries, stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_proj.weight", .{li}), c.kvDim(), H, layer_q8),
+                .v_proj = try quantizeMat(device, queue, exk, fd, &entries, stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.v_proj.weight", .{li}), c.kvDim(), H, layer_q8),
+                .o_proj = try quantizeMat(device, queue, exk, fd, &entries, stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.o_proj.weight", .{li}), H, c.qDim(), layer_q8),
+                .gate_proj = try quantizeMat(device, queue, exk, fd, &entries, stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.gate_proj.weight", .{li}), c.inter, H, layer_q8),
+                .up_proj = try quantizeMat(device, queue, exk, fd, &entries, stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.up_proj.weight", .{li}), c.inter, H, layer_q8),
+                .down_proj = try quantizeMat(device, queue, exk, fd, &entries, stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.down_proj.weight", .{li}), H, c.inter, layer_q8),
             };
             d.layers[li] = lw;
             d.weight_bytes += lw.bytes();
@@ -600,8 +606,9 @@ pub const Dspark = struct {
             }
         }
 
-        // 4. Load local full-vocab Q4-g64 lm_head [vocab, H] from target's exlr8-vocab.safetensors in 32768-row chunks!
+        // 4. Load local full-vocab lm_head [vocab, H] from target's exlr8-vocab.safetensors in 32768-row chunks (Q4 default, or Q8 via KIMI_DSPARK_LM_Q8=1)!
         {
+            const lm_q8 = if (std.c.getenv("KIMI_DSPARK_LM_Q8")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
             const vpath = try std.fmt.allocPrintSentinel(ta, "{s}/dense/exlr8-vocab.safetensors", .{target_dir}, 0);
             const vfd = std.c.open(vpath.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
             if (vfd < 0) return error.FileOpenFailed;
@@ -609,9 +616,9 @@ pub const Dspark = struct {
             _ = std.c.fcntl(vfd, F_NOCACHE, @as(c_int, 1));
 
             const mopts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
-            const wq = try device.buffer(@as(usize, c.vocab) * (H / 2), mopts);
+            const wq = try device.buffer(@as(usize, c.vocab) * (if (lm_q8) H else H / 2), mopts);
             errdefer wq.deinit();
-            const ws = try device.buffer(@as(usize, c.vocab) * (H / 64) * 4, mopts);
+            const ws = try device.buffer(@as(usize, c.vocab) * (if (lm_q8) (H / 32) * 2 else (H / 64) * 4), mopts);
             errdefer ws.deinit();
 
             const chunk_rows: u32 = 32768;
@@ -625,13 +632,23 @@ pub const Dspark = struct {
                 defer pool.pop();
                 const cb = queue.commandBuffer();
                 const enc = cb.compute(.serial);
-                exk.q4Quantize(
-                    enc,
-                    .{ .buf = stage },
-                    .{ .buf = wq, .off = @as(usize, r0) * (H / 2) },
-                    .{ .buf = ws, .off = @as(usize, r0) * (H / 64) * 4 },
-                    .{ .K = H, .N = nr, .src_stride = H, .src_col0 = 0 },
-                );
+                if (lm_q8) {
+                    exk.q8Quantize(
+                        enc,
+                        .{ .buf = stage },
+                        .{ .buf = wq, .off = @as(usize, r0) * H },
+                        .{ .buf = ws, .off = @as(usize, r0) * (H / 32) * 2 },
+                        .{ .K = H, .N = nr, .src_stride = H, .src_col0 = 0 },
+                    );
+                } else {
+                    exk.q4Quantize(
+                        enc,
+                        .{ .buf = stage },
+                        .{ .buf = wq, .off = @as(usize, r0) * (H / 2) },
+                        .{ .buf = ws, .off = @as(usize, r0) * (H / 64) * 4 },
+                        .{ .K = H, .N = nr, .src_stride = H, .src_col0 = 0 },
+                    );
+                }
                 enc.end();
                 cb.commit();
                 cb.wait();
@@ -640,7 +657,7 @@ pub const Dspark = struct {
                     return error.GpuFailed;
                 }
             }
-            d.lm_head = .{ .q4 = .{ .q = wq, .s = ws } };
+            d.lm_head = if (lm_q8) .{ .q8 = .{ .q = wq, .s = ws } } else .{ .q4 = .{ .q = wq, .s = ws } };
             d.weight_bytes += d.lm_head.bytes();
         }
 
@@ -681,10 +698,11 @@ pub const Dspark = struct {
             made_slots += 1;
         }
 
-        std.log.info("kimi-dspark: loaded {d}L Qwen3 drafter ({d:.2} GiB {s} + local Q4 lm_head, taps={any}, block={d}, window={d}, causal={any}, markov_r={d})", .{
+        std.log.info("kimi-dspark: loaded {d}L Qwen3 drafter ({d:.2} GiB {s} + local {s} lm_head, taps={any}, block={d}, window={d}, causal={any}, markov_r={d})", .{
             c.num_layers,
             @as(f64, @floatFromInt(d.weight_bytes)) / (1 << 30),
-            if (opts.use_q8) "Q8" else "Q4",
+            if (layer_q8) "Q8" else "Q4",
+            if (d.lm_head == .q8) "Q8" else "Q4",
             c.taps(),
             c.block_size,
             c.sliding_window,

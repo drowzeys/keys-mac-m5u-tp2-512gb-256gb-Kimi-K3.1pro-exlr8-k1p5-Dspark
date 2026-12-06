@@ -81,7 +81,7 @@ pub fn main(init: std.process.Init) !void {
         drafter_opt = try k3.dspark.Dspark.load(gpa, io, device, queue, lib, &exk, ddir, model_dir, &model.head.?, .{
             .streams = 1,
             .max_absorb_rows = 64,
-            .use_q8 = envBool("KIMI_DSPARK_Q8"),
+            .use_q8 = !envBool("KIMI_DSPARK_Q4"),
             .is_causal_override = if (envBool("KIMI_DSPARK_NONCAUSAL")) false else null,
         });
     };
@@ -265,15 +265,16 @@ pub fn main(init: std.process.Init) !void {
             var got: u32 = got_all;
             if (adaptive) {
                 // Pick optimal verify depth k* in 0..got_all maximizing E[tokens(k)] / verify_cost(1+k)!
-                // With q4_mma8 + routeTopkFast + direct_128_2ct: verify_ms(1..7) ≈ 53, 73, 91, 109, 127, 145, 163 ms!
+                // Calibrated live TP=2 verify_ms(1..8) with int16 imad + templated shared: ~51.5, 73.0, 92.0, 108.0, 127.0, 143.0, 159.0, 175.0 ms!
+                const w_costs = [_]f64{ 51.5, 73.0, 92.0, 108.0, 127.0, 143.0, 159.0, 175.0 };
                 var best_k: u32 = 0;
-                var best_tps: f64 = 1.0 / (53.0 + d.last_propose_ms);
+                var best_tps: f64 = 1.0 / (w_costs[0] + d.last_propose_ms);
                 var reach: f64 = 1.0;
                 var exp_toks: f64 = 1.0;
                 for (0..got_all) |j| {
                     reach *= @as(f64, confs[j]);
                     exp_toks += reach;
-                    const cost = 35.0 + 18.5 * @as(f64, @floatFromInt(j + 2)) + d.last_propose_ms;
+                    const cost = w_costs[j + 1] + d.last_propose_ms;
                     const tps_k = exp_toks / cost;
                     if (tps_k > best_tps) {
                         best_tps = tps_k;

@@ -898,11 +898,27 @@ pub const Model = struct {
             var enc = cb.compute(if (conc) .concurrent else .serial);
 
             for (start..end) |li| {
-                m.encodeLayer(&enc, k, exk, sc, exsc, st, pair, @intCast(li), &m.layers[li], conc) catch |err| {
+                const tap_mode: u32 = blk: {
+                    const raw = std.c.getenv("KIMI_TAP_MODE") orelse break :blk 2;
+                    break :blk std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 2;
+                };
+                var pre_tap: ?struct { buf: mtl.Buffer, idx: u32, count: u32 } = null;
+                if (taps) |t| {
+                    if (tap_mode == 1) {
+                        for (t.layers, 0..) |tl, j| if (tl + 1 == li) {
+                            pre_tap = .{ .buf = t.buf, .idx = @intCast(j), .count = @intCast(t.layers.len) };
+                        };
+                    } else if (tap_mode == 2) {
+                        for (t.layers, 0..) |tl, j| if (tl == li) {
+                            pre_tap = .{ .buf = t.buf, .idx = @intCast(j), .count = @intCast(t.layers.len) };
+                        };
+                    }
+                }
+                m.encodeLayerTap(&enc, k, exk, sc, exsc, st, pair, @intCast(li), &m.layers[li], conc, if (pre_tap) |pt| .{ .buf = pt.buf, .idx = pt.idx, .count = pt.count } else null) catch |err| {
                     enc.end();
                     return err;
                 };
-                if (taps) |t| {
+                if (taps) |t| if (tap_mode == 0) {
                     for (t.layers, 0..) |tl, j| if (tl == li) {
                         enc.setPipeline(t.pipeline);
                         enc.setBuffer(sc.prefix, 0, 0);
@@ -912,16 +928,31 @@ pub const Model = struct {
                         enc.dispatchGroups(mtl.Size.of((H / 8 + 255) / 256, sc.rows, 1), mtl.Size.of(256, 1, 1));
                         if (conc) enc.barrier();
                     };
-                }
+                };
             }
             if (is_last) {
-                k.resNorm(enc, sc.ref("prefix"), sc.ref("delta"), sc.ref("blocks"), .{ .buf = h.res_norm }, .{ .buf = h.res_proj }, .{ .buf = h.norm }, sc.ref("xin"), .{
+                const tap_mode: u32 = blk: {
+                    const raw = std.c.getenv("KIMI_TAP_MODE") orelse break :blk 2;
+                    break :blk std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 2;
+                };
+                var final_tap: ?struct { buf: mtl.Buffer, idx: u32, count: u32 } = null;
+                if (taps) |t| if (tap_mode == 1) {
+                    for (t.layers, 0..) |tl, j| if (tl == m.ready - 1) {
+                        final_tap = .{ .buf = t.buf, .idx = @intCast(j), .count = @intCast(t.layers.len) };
+                    };
+                };
+                const res_args: kernels.ResArgs = .{
                     .D = H,
                     .rows = sc.rows,
                     .blocks = (@as(u32, @intCast(m.ready)) - 1) / c.block + 1,
                     .flags = kernels.res_delta | kernels.res_prefix,
                     .eps = c.eps,
-                });
+                };
+                if (final_tap) |ft| {
+                    exk.resNormTap(enc, sc.ref("prefix"), sc.ref("delta"), sc.ref("blocks"), .{ .buf = h.res_norm }, .{ .buf = h.res_proj }, .{ .buf = h.norm }, sc.ref("xin"), .{ .buf = ft.buf }, res_args, ft.idx, ft.count);
+                } else {
+                    k.resNorm(enc, sc.ref("prefix"), sc.ref("delta"), sc.ref("blocks"), .{ .buf = h.res_norm }, .{ .buf = h.res_proj }, .{ .buf = h.norm }, sc.ref("xin"), res_args);
+                }
                 if (conc) enc.barrier();
                 const v_local = c.vocab / m.tp;
                 const last_only = sc.rows > 16;
@@ -947,9 +978,9 @@ pub const Model = struct {
                         p.rank,
                         if (tkt.spin) tkt.x else 0,
                     );
-                    if (conc) enc.barrier();
+                    if (conc and !tkt.spin) enc.barrier();
                 } else {
-                    matRows(k, exk, enc, xin_head, h.lm_head, logits_head, sc.ref("part"), false, H, c.vocab, head_rows, H, c.vocab);
+                    matRows(k, exk, enc, xin_head, h.lm_head, logits_head, sc.ref("part"), false, H, v_local, head_rows, H, c.vocab);
                     if (conc) enc.barrier();
                 }
                 k.greedy(enc, logits_head, tokens_head, head_rows, c.vocab);
@@ -1023,6 +1054,8 @@ pub const Model = struct {
         k.greedy(e.*, sc.ref("logits"), sc.ref("tokens"), sc.rows, c.vocab);
     }
 
+    const PreTap = struct { buf: mtl.Buffer, idx: u32, count: u32 };
+
     pub fn encodeLayer(
         m: *const Model,
         e: *mtl.ComputeEncoder,
@@ -1036,11 +1069,32 @@ pub const Model = struct {
         w: *const Layer,
         conc: bool,
     ) !void {
+        return m.encodeLayerTap(e, k, exk, sc, exsc, st, pair, i, w, conc, null);
+    }
+
+    fn encodeLayerTap(
+        m: *const Model,
+        e: *mtl.ComputeEncoder,
+        k: *const kernels.Kernels,
+        exk: *const ek.Exlr8Kernels,
+        sc: *round.Scratch,
+        exsc: *const Exlr8Scratch,
+        st: *const State,
+        pair: ?PairHooks,
+        i: u32,
+        w: *const Layer,
+        conc: bool,
+        pre_tap: ?PreTap,
+    ) !void {
         const c = &m.c;
         const H = c.hidden;
 
-        // Pre-attention AttnRes + norm
-        encodeResidual(k, c, sc, e.*, i, w, true);
+        // Pre-attention AttnRes + norm (with optional AttnRes hidden-state tap!)
+        if (pre_tap) |pt| {
+            encodeResidualTap(exk, c, sc, e.*, i, w, pt.buf, pt.idx, pt.count);
+        } else {
+            encodeResidual(k, c, sc, e.*, i, w, true);
+        }
         if (conc) e.barrier();
 
         // Attention (KDA or MLA), TP-split by heads
@@ -1111,7 +1165,7 @@ pub const Model = struct {
                         .rank = p.rank,
                         .spin_x = if (tkt.spin) tkt.x else 0,
                     });
-                    if (conc) e.barrier();
+                    if (conc and !tkt.spin) e.barrier();
                 } else {
                     matRows(k, exk, e.*, sc.ref("y"), a.o, sc.ref("delta"), sc.ref("part"), false, W_local, H, sc.rows, W_local, H);
                     if (conc) e.barrier();
@@ -1225,7 +1279,7 @@ pub const Model = struct {
                         .rank = p.rank,
                         .spin_x = if (tkt.spin) tkt.x else 0,
                     });
-                    if (conc) e.barrier();
+                    if (conc and !tkt.spin) e.barrier();
                 } else {
                     matRows(k, exk, e.*, sc.ref("y"), a.o, sc.ref("delta"), sc.ref("part"), false, ow, H, sc.rows, ow, H);
                     if (conc) e.barrier();
@@ -1250,7 +1304,7 @@ pub const Model = struct {
                     if (conc) e.barrier();
                     const tkt = p.relay(e, @as(usize, sc.rows) * H * 4, sc.rows <= 16);
                     exk.pairSumBf16(e.*, .{ .buf = p.wbuf, .off = tkt.sync_off }, .{ .buf = p.wbuf, .off = tkt.flag_off }, .{ .buf = p.wbuf, .off = tkt.send_off }, .{ .buf = p.wbuf, .off = tkt.recv_off }, sc.ref("delta"), sc.rows, H, H, p.rank, if (tkt.spin) tkt.x else 0);
-                    if (conc) e.barrier();
+                    if (conc and !tkt.spin) e.barrier();
                 } else {
                     matRows(k, exk, e.*, sc.ref("dact"), d.down, sc.ref("delta"), sc.ref("part"), false, inter_local, H, sc.rows, inter_local, H);
                     if (conc) e.barrier();
@@ -1282,16 +1336,16 @@ pub const Model = struct {
                     const sh_dst = if (pair) |p| p.part().at(L * 4) else sc.ref("sh");
                     const sh_f32 = pair != null;
 
-                    // Wave 1: router + routed_down_proj + shared preRot (all read xin!)
+                    // Wave 1: router + routed_down_proj + shared preRotH (all read xin!)
                     matRows(k, exk, e.*, xin, mo.router, sc.ref("rlogits"), sc.ref("part"), true, H, c.experts, sc.rows, H, c.experts);
                     matRows(k, exk, e.*, xin, mo.down, sc.ref("lat"), sc.ref("part"), false, H, L, sc.rows, H, L);
-                    if (m.runs_shared) exk.preRot(e.*, xin, mo.sh_signs_in, .{ .buf = exsc.x_rot_sh }, exsc.xSumSh(), sc.rows, H, H);
+                    if (m.runs_shared) exk.preRotH(e.*, xin, mo.sh_signs_in, .{ .buf = exsc.x_rot_sh }, exsc.xSumSh(), sc.rows, H, H);
                     e.barrier();
 
                     if (!many) {
-                        // Wave 2 (rows==1): routerPlanR1 + routed preRot + sharedGuPart!
+                        // Wave 2 (rows==1): routerPlanR1 + routed preRotH (half2) + sharedGuPart!
                         exk.routerPlanR1(e.*, sc.ref("rlogits"), .{ .buf = mo.bias }, sc.ref("tids"), sc.ref("tw"), sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), sc.ref("where"), .{ .experts = c.experts, .topk = c.topk });
-                        exk.preRot(e.*, sc.ref("lat"), mo.signs_in, .{ .buf = exsc.x_rot_lat }, exsc.xSumLat(), 1, L, L);
+                        exk.preRotH(e.*, sc.ref("lat"), mo.signs_in, .{ .buf = exsc.x_rot_lat }, exsc.xSumLat(), 1, L, L);
                         if (m.runs_shared) exk.sharedGuPart(e.*, .{ .buf = exsc.x_rot_sh }, mo.sh_gate_t, mo.sh_up_t, mo.sh_gate_su, mo.sh_up_su, part_sh, sargs);
                         e.barrier();
 
@@ -1310,9 +1364,9 @@ pub const Model = struct {
                         if (m.runs_shared) exk.sharedDownEpi(e.*, part_sh, mo.sh_down_sv, mo.sh_signs_out, exsc.shActSum(), sh_dst, sh_f32, sargs);
                         e.barrier();
                     } else {
-                        // Wave 2a (rows=2..8): parallel routeTopkFast + routed preRot + sharedGuVerifyPart!
+                        // Wave 2a (rows=2..8): parallel routeTopkFast + routed preRotH (int16) + sharedGuVerifyPart!
                         exk.routeTopkFast(e.*, sc.ref("rlogits"), .{ .buf = mo.bias }, sc.ref("tids"), sc.ref("tw"), sc.rows, .{ .experts = c.experts, .topk = c.topk });
-                        exk.preRot(e.*, sc.ref("lat"), mo.signs_in, .{ .buf = exsc.x_rot_lat }, exsc.xSumLat(), sc.rows, L, L);
+                        exk.preRotH(e.*, sc.ref("lat"), mo.signs_in, .{ .buf = exsc.x_rot_lat }, exsc.xSumLat(), sc.rows, L, L);
                         if (m.runs_shared) exk.sharedGuVerifyPart(e.*, .{ .buf = exsc.x_rot_sh }, mo.sh_gate_t, mo.sh_up_t, mo.sh_gate_su, mo.sh_up_su, part_sh, sargs);
                         e.barrier();
 
@@ -1342,7 +1396,7 @@ pub const Model = struct {
                         e.barrier();
                         const tkt = p.relay(e, @as(usize, sc.rows) * pkt_stride * 4, true);
                         exk.pairMoeExchange(e.*, .{ .buf = p.wbuf, .off = tkt.sync_off }, .{ .buf = p.wbuf, .off = tkt.flag_off }, .{ .buf = p.wbuf, .off = tkt.send_off }, .{ .buf = p.wbuf, .off = tkt.recv_off }, .{ .buf = mo.norm }, sc.ref("ynorm"), sc.ref("sh"), sc.rows, L, H, p.rank, if (tkt.spin) tkt.x else 0, c.eps);
-                        e.barrier();
+                        if (!tkt.spin) e.barrier();
                     } else {
                         exk.routedCombine(e.*, .{ .buf = exsc.z_out }, sc.ref("where"), sc.ref("tids"), sc.ref("tw"), mo.down_sv, mo.signs_out, exsc.actSum(), sc.ref("ysum"), false, sc.rows, L, c.topk, L, m.slice.owned());
                         e.barrier();
@@ -1368,7 +1422,11 @@ pub const Model = struct {
                         .last = c.experts,
                     });
                     matRows(k, exk, e.*, xin, mo.down, sc.ref("lat"), sc.ref("part"), false, H, L, sc.rows, H, L);
-                    exk.preRot(e.*, sc.ref("lat"), mo.signs_in, .{ .buf = exsc.x_rot_lat }, exsc.xSumLat(), sc.rows, L, L);
+                    if (!many) {
+                        exk.preRotH(e.*, sc.ref("lat"), mo.signs_in, .{ .buf = exsc.x_rot_lat }, exsc.xSumLat(), sc.rows, L, L);
+                    } else {
+                        exk.preRot(e.*, sc.ref("lat"), mo.signs_in, .{ .buf = exsc.x_rot_lat }, exsc.xSumLat(), sc.rows, L, L);
+                    }
                     exk.routedGu(e.*, .{ .buf = exsc.x_rot_lat }, mo.gate_t, mo.up_t, mo.gate_su, mo.gate_svh, mo.up_su, mo.up_svh, mo.down_suh, sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), part_r, exsc.xSumLat(), .{ .buf = exsc.act_rot }, exsc.actSum(), many, max_slots, rargs);
                     exk.routedDown(e.*, .{ .buf = exsc.act_rot }, mo.down_t, sc.ref("slots"), sc.ref("nslots"), .{ .buf = exsc.z_out }, many, max_slots, rargs);
 
@@ -1378,7 +1436,11 @@ pub const Model = struct {
                         exk.routedCombine(e.*, .{ .buf = exsc.z_out }, sc.ref("where"), sc.ref("tids"), sc.ref("tw"), mo.down_sv, mo.signs_out, exsc.actSum(), dst, true, sc.rows, L, c.topk, pkt_stride, m.slice.owned());
                         if (m.runs_shared) {
                             const sargs: ek.Exlr8SharedArgs = .{ .H = H, .I = c.shared_inter, .rows = sc.rows, .y_stride = pkt_stride, .beta = c.situ_beta, .lin = c.situ_linear };
-                            exk.preRot(e.*, xin, mo.sh_signs_in, .{ .buf = exsc.x_rot_sh }, exsc.xSumSh(), sc.rows, H, H);
+                            if (!many) {
+                                exk.preRotH(e.*, xin, mo.sh_signs_in, .{ .buf = exsc.x_rot_sh }, exsc.xSumSh(), sc.rows, H, H);
+                            } else {
+                                exk.preRot(e.*, xin, mo.sh_signs_in, .{ .buf = exsc.x_rot_sh }, exsc.xSumSh(), sc.rows, H, H);
+                            }
                             exk.sharedGu(e.*, .{ .buf = exsc.x_rot_sh }, mo.sh_gate_t, mo.sh_up_t, mo.sh_gate_su, mo.sh_gate_svh, mo.sh_up_su, mo.sh_up_svh, mo.sh_down_suh, part_sh, exsc.xSumSh(), .{ .buf = exsc.sh_act_rot }, exsc.shActSum(), sargs);
                             exk.sharedDown(e.*, .{ .buf = exsc.sh_act_rot }, mo.sh_down_t, mo.sh_down_sv, mo.sh_signs_out, part_sh, exsc.shActSum(), dst.at(L * 4), true, sargs);
                         }
@@ -1388,7 +1450,11 @@ pub const Model = struct {
                         exk.routedCombine(e.*, .{ .buf = exsc.z_out }, sc.ref("where"), sc.ref("tids"), sc.ref("tw"), mo.down_sv, mo.signs_out, exsc.actSum(), sc.ref("ysum"), false, sc.rows, L, c.topk, L, m.slice.owned());
                         if (m.runs_shared) {
                             const sargs: ek.Exlr8SharedArgs = .{ .H = H, .I = c.shared_inter, .rows = sc.rows, .y_stride = H, .beta = c.situ_beta, .lin = c.situ_linear };
-                            exk.preRot(e.*, xin, mo.sh_signs_in, .{ .buf = exsc.x_rot_sh }, exsc.xSumSh(), sc.rows, H, H);
+                            if (!many) {
+                                exk.preRotH(e.*, xin, mo.sh_signs_in, .{ .buf = exsc.x_rot_sh }, exsc.xSumSh(), sc.rows, H, H);
+                            } else {
+                                exk.preRot(e.*, xin, mo.sh_signs_in, .{ .buf = exsc.x_rot_sh }, exsc.xSumSh(), sc.rows, H, H);
+                            }
                             exk.sharedGu(e.*, .{ .buf = exsc.x_rot_sh }, mo.sh_gate_t, mo.sh_up_t, mo.sh_gate_su, mo.sh_gate_svh, mo.sh_up_su, mo.sh_up_svh, mo.sh_down_suh, part_sh, exsc.xSumSh(), .{ .buf = exsc.sh_act_rot }, exsc.shActSum(), sargs);
                             exk.sharedDown(e.*, .{ .buf = exsc.sh_act_rot }, mo.sh_down_t, mo.sh_down_sv, mo.sh_signs_out, part_sh, exsc.shActSum(), sc.ref("sh"), false, sargs);
                         }
@@ -1423,6 +1489,20 @@ fn encodeResidual(k: *const kernels.Kernels, c: *const Config, sc: *round.Scratc
         .flags = flags,
         .eps = c.eps,
     });
+}
+
+fn encodeResidualTap(exk: *const ek.Exlr8Kernels, c: *const Config, sc: *round.Scratch, e: mtl.ComputeEncoder, i: u32, w: *const Layer, tap_buf: mtl.Buffer, tap_idx: u32, num_taps: u32) void {
+    const boundary = i % c.block == 0;
+    var flags: u32 = kernels.res_delta | kernels.res_prefix;
+    if (i == 0) flags = kernels.res_prefix;
+    if (boundary) flags |= kernels.res_append;
+    exk.resNormTap(e, sc.ref("prefix"), sc.ref("delta"), sc.ref("blocks"), .{ .buf = w.sa_res_norm }, .{ .buf = w.sa_res_proj }, .{ .buf = w.in_norm }, sc.ref("xin"), .{ .buf = tap_buf }, .{
+        .D = c.hidden,
+        .rows = sc.rows,
+        .blocks = c.blocksBefore(i),
+        .flags = flags,
+        .eps = c.eps,
+    }, tap_idx, num_taps);
 }
 
 fn matRows(k: *const kernels.Kernels, exk: *const ek.Exlr8Kernels, e: mtl.ComputeEncoder, x: Ref, w: DenseMat, y: Ref, part: Ref, f32_out: bool, K: u32, N: u32, rows: u32, x_stride: u32, y_stride: u32) void {
