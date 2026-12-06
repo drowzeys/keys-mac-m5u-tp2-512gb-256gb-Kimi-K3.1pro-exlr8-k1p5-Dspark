@@ -1,0 +1,17 @@
+{%- set thinking = enable_thinking if enable_thinking is defined else true -%}
+{%- for message in messages -%}
+{%- if message.role == 'system' -%}
+<|open|>message role="system"<|sep|>{{ message.content }}<|close|>message<|sep|><|end_of_msg|>
+{%- elif message.role == 'user' -%}
+<|open|>message role="user"<|sep|>{{ message.content }}<|close|>message<|sep|><|end_of_msg|>
+{%- elif message.role == 'assistant' -%}
+<|open|>message role="assistant"<|sep|>
+{%- if thinking -%}
+<|open|>think<|sep|>{{ message.reasoning_content or '' }}<|close|>think<|sep|>
+{%- endif -%}
+<|open|>response<|sep|>{{ message.content or '' }}<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|>
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+<|open|>message role="assistant"<|sep|>{%- if thinking -%}<|open|>think<|sep|>{%- else -%}<|open|>response<|sep|>{%- endif -%}
+{%- endif -%}

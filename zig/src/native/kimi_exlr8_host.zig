@@ -1,0 +1,823 @@
+//! Kimi K3.1 Pro (EXLR8 v4 pmul1x-f16 K1.5/K2) native Metal server on one Mac or a two-Mac TP=2 TB5 MCDMA pair.
+const std = @import("std");
+const platform = @import("sys");
+const mtl = @import("metal");
+const family = @import("kimi_k3");
+const api = @import("engine_api");
+const tf = @import("tensorfold");
+const lanes = tf.lanes;
+const be = lanes.backend;
+const pr = tf.pair_rows;
+const cache_fit = @import("cache_fit.zig");
+const A = std.mem.Allocator;
+
+const gpu_rows: u32 = 128;
+const window: u32 = family.backend.window;
+
+const CmdKind = enum(u32) {
+    reset = 1,
+    run = 2,
+    advance = 3,
+    run_one = 4,
+};
+
+fn envU32(name: [*:0]const u8) ?u32 {
+    const raw = platform.c.getenv(name) orelse return null;
+    return std.fmt.parseInt(u32, std.mem.span(raw), 10) catch null;
+}
+
+fn pairPartFn(ptr: *anyopaque) family.kernels.Ref {
+    const p: *pr.Pair = @ptrCast(@alignCast(ptr));
+    const r = p.part().ref;
+    return .{ .buf = r.buf, .off = r.off };
+}
+
+fn pairRelayFn(ptr: *anyopaque, e: *mtl.ComputeEncoder, bytes: usize, use_spin: bool) family.exlr8_model.PairHooks.QueueTicket {
+    const p: *pr.Pair = @ptrCast(@alignCast(ptr));
+    const t = p.relaySeam(e, bytes, use_spin);
+    return .{ .x = t.x, .send_off = t.send_off, .recv_off = t.recv_off, .sync_off = t.sync_off, .flag_off = t.flag_off, .spin = t.spin };
+}
+
+fn makePairHooks(p: *pr.Pair) family.exlr8_model.PairHooks {
+    return .{
+        .ptr = p,
+        .rank = p.rank,
+        .wbuf = p.wbuf,
+        .partFn = pairPartFn,
+        .relayFn = pairRelayFn,
+    };
+}
+
+const SlotState = struct {
+    stream: ?*lanes.Stream = null,
+    start: u32 = 0,
+    first: usize = 0,
+    verified: usize = 0,
+    pending_abs_pos: u32 = 0,
+    pending_abs_row_off: u32 = 0,
+    pending_abs_rows: u32 = 0,
+};
+
+// Measured 93-layer TP=2 (Mac A 512GB + Mac B 256GB, 4x TB5 MCDMA) forward latency by total rows (1..8 fast concurrent + q4_mma8 + routed_v path).
+const verify_window: u32 = 8;
+const tp2_window_costs = [_]lanes.config.Cost{
+    .{ .width = 1, .ms = 54.0 },
+    .{ .width = 2, .ms = 85.5 },
+    .{ .width = 3, .ms = 102.5 },
+    .{ .width = 4, .ms = 116.5 },
+    .{ .width = 5, .ms = 137.5 },
+    .{ .width = 6, .ms = 154.0 },
+    .{ .width = 7, .ms = 170.0 },
+    .{ .width = 8, .ms = 186.0 },
+};
+
+const Exlr8Metal = struct {
+    a: A,
+    device: mtl.Device,
+    queue: mtl.Queue,
+    library: mtl.Library,
+    k: family.kernels.Kernels,
+    exk: family.exlr8_kernels.Exlr8Kernels,
+    model: family.exlr8_model.Model,
+    dspark: ?*family.dspark.Dspark,
+    state: family.state.State,
+    scratch: family.round.Scratch,
+    exsc: family.exlr8_model.Exlr8Scratch,
+    pair: ?*pr.Pair,
+    slots: []SlotState,
+    last: mtl.Buffer,
+    resident: mtl.ResidencySet,
+    values: []f32,
+    words: std.ArrayList(u32) = .empty,
+    answers: [4096]struct { handle: u64 = 0, token: u32 = 0 } = @splat(.{}),
+    next: u64 = 0,
+    healthy: std.atomic.Value(bool) = .init(true),
+    last_gpu_ms: f64 = 0,
+
+    fn init(gpa: A, io: std.Io, dir: []const u8, speed_up: ?[]const u8, drafter_dir: ?[]const u8, streams: u32, capacity: u32) !*Exlr8Metal {
+        const m = try gpa.create(Exlr8Metal);
+        errdefer gpa.destroy(m);
+
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+
+        const device = try mtl.Device.init();
+        errdefer device.deinit();
+        const queue = try device.queue();
+        errdefer queue.deinit();
+        const library = try mtl.Library.fromBytes(device, @import("kimi_metallib").bytes);
+        errdefer library.deinit();
+        var k = try family.kernels.Kernels.init(device, library);
+        errdefer k.deinit();
+        var exk = try family.exlr8_kernels.Exlr8Kernels.init(device, library);
+        errdefer exk.deinit();
+
+        var pair_opt: ?*pr.Pair = null;
+        if (speed_up) |settings_path| {
+            // Max single exchange: max(256 * 10752 * 4 = 11 MiB, 256 * 81920 * 2 = 40 MiB -> prefill only needs last row logits or 16 window rows = 2.6 MiB, so 12 MiB covers 256 MoE rows & 64 logit rows!)
+            pair_opt = try pr.Pair.init(gpa, io, device, settings_path, @as(usize, gpu_rows) * 10752 * 4);
+        }
+        errdefer if (pair_opt) |p| p.deinit();
+
+        const tp: u32 = if (pair_opt != null) 2 else 1;
+        const my_rank: u32 = if (pair_opt) |p| p.rank else 0;
+        const quant_q8 = (envU32("KIMI_DENSE_BF16") orelse 0) == 0;
+        const quant_q4 = quant_q8 and (envU32("KIMI_DENSE_Q8") orelse 0) == 0;
+        const layers_limit = envU32("KIMI_LAYERS");
+
+        const t0 = std.Io.Timestamp.now(io, .awake);
+        var model = try family.exlr8_model.Model.load(gpa, io, device, queue, &k, &exk, dir, .{
+            .tp = tp,
+            .rank = my_rank,
+            .quant_q8 = quant_q8,
+            .quant_q4 = quant_q4,
+            .layers_limit = layers_limit,
+            .verbose = true,
+        });
+        errdefer model.deinit();
+
+        const c = model.c;
+        const layer_ids = try gpa.alloc(u32, model.ready);
+        defer gpa.free(layer_ids);
+        for (layer_ids, 0..) |*li, i| li.* = @intCast(i);
+
+        const local_kda_heads = c.kda_heads / tp;
+        var state = try family.state.State.init(gpa, device, c, .{ .slots = streams, .log_rows = window, .max_ctx = capacity, .dsa_sparse = c.dsa != null }, layer_ids, local_kda_heads);
+        errdefer state.deinit();
+        var scratch = try family.round.Scratch.init(device, &c, gpu_rows);
+        errdefer scratch.deinit();
+        var exsc = try family.exlr8_model.Exlr8Scratch.init(device, &c, gpu_rows, model.slice.owned(), tp, capacity);
+        errdefer exsc.deinit();
+
+        const slots = try gpa.alloc(SlotState, streams);
+        errdefer gpa.free(slots);
+        @memset(slots, .{});
+
+        var dspark_opt: ?*family.dspark.Dspark = null;
+        if (my_rank == 0) if (drafter_dir) |ddir| {
+            dspark_opt = try family.dspark.Dspark.load(gpa, io, device, queue, library, &exk, ddir, dir, &model.head.?, .{
+                .streams = streams,
+                .max_absorb_rows = gpu_rows,
+                .use_q8 = (envU32("KIMI_DSPARK_Q8") orelse 0) != 0,
+            });
+        };
+        errdefer if (dspark_opt) |d| d.deinit();
+
+        const last = try device.buffer(@as(usize, streams) * c.vocab * 2, mtl.ResourceOptions.shared);
+        errdefer last.deinit();
+        const values = try gpa.alloc(f32, c.vocab);
+        errdefer gpa.free(values);
+
+        var bufs: std.ArrayList(mtl.Buffer) = .empty;
+        defer bufs.deinit(gpa);
+        // With Q4/Q8 hybrid dense (16.9 GiB) + MADV_DONTNEED on BF16 dense shards, BOTH 512 GB Mac A and 256 GB Mac B keep all 92 layers permanently wired with >50 GiB free!
+        try model.buffers(&bufs, gpa, true);
+        if (dspark_opt) |d| try d.appendBuffers(&bufs, gpa);
+        try state.buffers(&bufs, gpa);
+        try exsc.buffers(&bufs, gpa);
+        inline for (@typeInfo(family.round.Scratch).@"struct".field_names, @typeInfo(family.round.Scratch).@"struct".field_types) |f, T| {
+            if (T == mtl.Buffer) try bufs.append(gpa, @field(scratch, f));
+        }
+        try bufs.append(gpa, last);
+        if (pair_opt) |p| try bufs.append(gpa, p.wbuf);
+
+        const resident = try device.residencySet(bufs.items.len);
+        errdefer resident.deinit();
+        for (bufs.items) |b| resident.add(b);
+        resident.commit();
+        queue.addResidencySet(resident);
+
+        // Warm up GPU residency set before signaling pair ready() so first request doesn't stall wiring 300+ GiB!
+        {
+            const wcb = queue.commandBuffer();
+            const wenc = wcb.compute(.serial);
+            wenc.end();
+            wcb.commit();
+            wcb.wait();
+        }
+
+        if (pair_opt) |p| try p.ready();
+        const secs = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
+        std.log.info("kimi-exlr8 rank {d}/{d}: READY in {d:.1} s (dense {d:.1} GiB {s}, experts {d:.1} GiB, halves {d}..{d}, shared={any}, ctx={d}, streams={d})", .{
+            my_rank,
+            tp,
+            secs,
+            @as(f64, @floatFromInt(model.dense_bytes)) / (1 << 30),
+            if (!quant_q8) "BF16" else if (quant_q4) "Q4/Q8" else "Q8",
+            @as(f64, @floatFromInt(model.expert_bytes)) / (1 << 30),
+            model.slice.half_lo,
+            model.slice.half_hi,
+            model.runs_shared,
+            capacity,
+            streams,
+        });
+
+        m.* = .{
+            .a = gpa,
+            .device = device,
+            .queue = queue,
+            .library = library,
+            .k = k,
+            .exk = exk,
+            .model = model,
+            .dspark = dspark_opt,
+            .state = state,
+            .scratch = scratch,
+            .exsc = exsc,
+            .pair = pair_opt,
+            .slots = slots,
+            .last = last,
+            .resident = resident,
+            .values = values,
+        };
+        return m;
+    }
+
+    fn deinit(m: *Exlr8Metal) void {
+        m.queue.removeResidencySet(m.resident);
+        m.resident.deinit();
+        if (m.pair) |p| p.deinit();
+        m.words.deinit(m.a);
+        m.last.deinit();
+        m.state.deinit();
+        m.scratch.deinit();
+        m.exsc.deinit();
+        if (m.dspark) |d| d.deinit();
+        m.model.deinit();
+        m.exk.deinit();
+        m.k.deinit();
+        m.library.deinit();
+        m.queue.deinit();
+        m.device.deinit();
+        m.a.free(m.values);
+        m.a.free(m.slots);
+        m.a.destroy(m);
+    }
+
+    fn rank(m: *const Exlr8Metal) u32 {
+        return if (m.pair) |p| p.rank else 0;
+    }
+
+    fn sendReset(m: *Exlr8Metal, slot: u32) !void {
+        if (m.pair) |p| if (p.rank == 0) {
+            m.words.clearRetainingCapacity();
+            try m.words.append(m.a, slot);
+            try p.send(@intFromEnum(CmdKind.reset), m.words.items);
+        };
+        m.state.reset(slot);
+    }
+
+    fn sendAdvance(m: *Exlr8Metal, slot: u32, start_pos: u32, rows: u32, commit: bool, kept: u32) !void {
+        if (m.pair) |p| if (p.rank == 0) {
+            m.words.clearRetainingCapacity();
+            try m.words.appendSlice(m.a, &.{ slot, start_pos, rows, @intFromBool(commit), kept });
+            try p.send(@intFromEnum(CmdKind.advance), m.words.items);
+        };
+        m.state.streams[slot].pos = start_pos;
+        m.state.advance(slot, rows, commit, kept);
+    }
+
+    fn sendRun(m: *Exlr8Metal, segments: []const family.round.Segment, ids: []const u32) !void {
+        if (m.pair) |p| if (p.rank == 0) {
+            m.words.clearRetainingCapacity();
+            try m.words.append(m.a, @intCast(segments.len));
+            for (segments) |s| try m.words.appendSlice(m.a, &.{ s.slot, s.rows, @intFromBool(s.commit) });
+            try m.words.append(m.a, @intCast(ids.len));
+            try m.words.appendSlice(m.a, ids);
+            try p.send(@intFromEnum(CmdKind.run), m.words.items);
+        };
+        try m.runLocal(segments, ids);
+    }
+
+    fn flushPendingAbsorb(m: *Exlr8Metal) !void {
+        const d = m.dspark orelse return;
+        for (m.slots, 0..) |*slot, i| {
+            if (slot.pending_abs_rows > 0) {
+                const rows = slot.pending_abs_rows;
+                slot.pending_abs_rows = 0;
+                try d.absorb(m.queue, &m.k, &m.exk, @intCast(i), slot.pending_abs_pos, slot.pending_abs_row_off, rows);
+            }
+        }
+    }
+
+    fn runLocal(m: *Exlr8Metal, segments: []const family.round.Segment, ids: []const u32) !void {
+        if (!m.healthy.load(.acquire)) return error.KimiEngineFailed;
+        for (ids) |id| if (id >= m.model.c.vocab) return error.KimiTokenOutOfRange;
+        try m.flushPendingAbsorb();
+        try m.scratch.load(&m.state, segments, ids);
+        const ph: ?family.exlr8_model.PairHooks = if (m.pair) |p| makePairHooks(p) else null;
+        const tap_opt: ?family.exlr8_model.TapOut = if (m.dspark) |d| d.tapOut() else null;
+        const chunk_layers: u32 = 96;
+        const gpu_s = m.model.runForwardWithTaps(m.queue, &m.k, &m.exk, &m.scratch, &m.exsc, &m.state, ph, chunk_layers, tap_opt) catch |err| {
+            m.healthy.store(false, .release);
+            return err;
+        };
+        if (m.pair) |p| if (p.failed()) {
+            m.healthy.store(false, .release);
+            return error.PairLinkFailed;
+        };
+        m.last_gpu_ms = gpu_s * 1e3;
+    }
+
+    fn followLoop(m: *Exlr8Metal) !void {
+        const p = m.pair orelse return;
+        var cmd_words: std.ArrayList(u32) = .empty;
+        defer cmd_words.deinit(m.a);
+        var segs: [8]family.round.Segment = undefined;
+        while (try p.next(m.a, &cmd_words)) |raw_kind| {
+            const kind = std.enums.fromInt(CmdKind, raw_kind) orelse return error.CommandOutOfStep;
+            const w = cmd_words.items;
+            switch (kind) {
+                .reset => {
+                    if (w.len != 1) return error.CommandOutOfStep;
+                    m.state.reset(w[0]);
+                },
+                .advance => {
+                    if (w.len != 5) return error.CommandOutOfStep;
+                    m.state.streams[w[0]].pos = w[1];
+                    m.state.advance(w[0], w[2], w[3] != 0, w[4]);
+                },
+                .run => {
+                    if (w.len < 2) return error.CommandOutOfStep;
+                    const nseg = w[0];
+                    if (nseg == 0 or nseg > 8 or w.len < 1 + 3 * nseg + 1) return error.CommandOutOfStep;
+                    for (0..nseg) |j| {
+                        segs[j] = .{ .slot = w[1 + 3 * j], .rows = w[1 + 3 * j + 1], .commit = w[1 + 3 * j + 2] != 0 };
+                    }
+                    const nids = w[1 + 3 * nseg];
+                    const ids_off = 2 + 3 * nseg;
+                    if (w.len != ids_off + nids) return error.CommandOutOfStep;
+                    try m.runLocal(segs[0..nseg], w[ids_off..][0..nids]);
+                },
+                .run_one => {
+                    if (w.len != 2) return error.CommandOutOfStep;
+                    try m.runLocal(&.{.{ .slot = w[0], .rows = 1, .commit = true }}, &.{w[1]});
+                    m.state.advance(w[0], 1, true, 1);
+                },
+            }
+        }
+    }
+
+    fn facts(m: *const Exlr8Metal) lanes.Model {
+        if (m.dspark != null) {
+            return .{
+                .exact_width = verify_window,
+                .hidden_rows = true,
+                .batch_rows = gpu_rows,
+                .max_streams = @intCast(m.slots.len),
+                .streams_exact = true,
+                .copy_drafts = true,
+                .mtp = true,
+                .speculate = true,
+                .speculate_early = false,
+                .fixed_draft_block = true,
+                .drafts = verify_window - 1,
+                .mtp_step_ms = 3.6 / @as(f64, verify_window - 1),
+                .draft_probabilities = true,
+                .plain_guard = true,
+                .window_costs = &tp2_window_costs,
+                .shared_costs = &tp2_window_costs,
+            };
+        }
+        return .{ .exact_width = verify_window, .hidden_rows = true, .batch_rows = gpu_rows, .max_streams = @intCast(m.slots.len), .streams_exact = true, .copy_drafts = true, .window_costs = &tp2_window_costs, .shared_costs = &tp2_window_costs };
+    }
+
+    fn backend(m: *Exlr8Metal) be.Backend {
+        return .{ .ptr = m, .chunk_invariant = true, .vtable = &.{
+            .prefill = prefill,
+            .prefill_step = step,
+            .reports_fill = true,
+            .first = first,
+            .first_masked = firstMasked,
+            .queue = queueOne,
+            .read = read,
+            .verify = verify,
+            .keep = keep,
+            .draft = draft,
+            .held = held,
+            .probabilities = probabilities,
+            .release = release,
+        } };
+    }
+
+    fn self(ptr: *anyopaque) *Exlr8Metal {
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    fn find(m: *Exlr8Metal, s: *lanes.Stream) !u32 {
+        for (m.slots, 0..) |slot, i| if (slot.stream == s) return @intCast(i);
+        return error.UnknownKimiStream;
+    }
+
+    fn logits(m: *Exlr8Metal, slot: u32) []u16 {
+        const v = m.model.c.vocab;
+        return m.last.slice(u16, m.slots.len * v)[@as(usize, slot) * v ..][0..v];
+    }
+
+    fn storeLast(m: *Exlr8Metal, slot: u32, row: usize) void {
+        const v = m.model.c.vocab;
+        @memcpy(m.logits(slot), m.scratch.logits.slice(u16, (row + 1) * v)[row * v ..]);
+    }
+
+    fn acquire(m: *Exlr8Metal, s: *lanes.Stream) !u32 {
+        if (m.rank() != 0) return error.FollowsPeer;
+        if (!m.healthy.load(.acquire)) return error.KimiEngineFailed;
+        const cap = m.state.limits.max_ctx;
+        if (s.prompt_len == 0 or s.prompt_len > cap or s.max_new > cap - s.prompt_len) return error.KimiContextLimit;
+        if (s.images.len > 0 or s.embedding != null) return error.KimiTextOnly;
+        if (s.logprobs != null or s.prompt_logprobs != null) return error.KimiLogprobsUnsupported;
+        for (s.prompt()) |id| if (id >= m.model.c.vocab) return error.KimiTokenOutOfRange;
+        for (m.slots, 0..) |*slot, i| if (slot.stream == null) {
+            try m.sendReset(@intCast(i));
+            if (m.dspark) |d| d.reset(@intCast(i));
+            slot.* = .{ .stream = s };
+            s.cached = 0;
+            s.fill_at.store(0, .release);
+            return @intCast(i);
+        };
+        return error.KimiNoStreamSlot;
+    }
+
+    fn prefill(ptr: *anyopaque, s: *lanes.Stream) !void {
+        while (!try step(ptr, s, 0)) {}
+    }
+
+    fn step(ptr: *anyopaque, s: *lanes.Stream, max_rows: u32) !bool {
+        const m = self(ptr);
+        const slot = m.find(s) catch try m.acquire(s);
+        const pos = m.state.streams[slot].pos;
+        if (s.isCancelled()) {
+            s.keepInterruptedPrefill(pos);
+            return error.Cancelled;
+        }
+        if (pos == s.prompt_len) return true;
+        // Prefill computes lm_head on the last row only (160 KiB), so full 256-row chunks fit easily in pair slot_bytes!
+        const cap_rows: u32 = gpu_rows;
+        var end = @min(s.prompt_len, pos + @min(cap_rows, if (max_rows == 0) cap_rows else max_rows));
+        for (s.chunks) |cut| if (cut > pos) {
+            end = @min(end, cut);
+            break;
+        };
+        const rows: u32 = @intCast(end - pos);
+        try m.sendRun(&.{.{ .slot = slot, .rows = rows, .commit = true }}, s.prompt()[pos..end]);
+        if (m.dspark) |d| try d.absorb(m.queue, &m.k, &m.exk, slot, pos, 0, rows);
+        lanes.prefill_widths.completed(m.a, s, rows);
+        m.storeLast(slot, rows - 1);
+        try m.sendAdvance(slot, pos, rows, true, rows);
+        s.fill_at.store(@intCast(end), .release);
+        return end == s.prompt_len;
+    }
+
+    fn draw(m: *Exlr8Metal, s: *lanes.Stream, logits_: []const u16, pos: u64, mask: []const u32) !u32 {
+        for (logits_, m.values, 0..) |bits, *out, i| {
+            out.* = @bitCast(@as(u32, bits) << 16);
+            if (mask.len > 0 and !lanes.grammar.allows(mask, i)) out.* = -std.math.inf(f32);
+        }
+        if (s.sampling) |sample| if (sample.temperature > 0)
+            return lanes.gpu_full.sample(m.a, m.values, sample, @intCast(pos), null);
+        return greedy(m.values);
+    }
+
+    fn answer(m: *Exlr8Metal, token: u32) !u64 {
+        m.next = try std.math.add(u64, m.next, 1);
+        m.answers[m.next % m.answers.len] = .{ .handle = m.next, .token = token };
+        return m.next;
+    }
+
+    fn first(ptr: *anyopaque, s: *lanes.Stream, pos: u64) !u64 {
+        return firstMasked(ptr, s, pos, &.{});
+    }
+
+    fn firstMasked(ptr: *anyopaque, s: *lanes.Stream, pos: u64, mask: []const u32) !u64 {
+        const m = self(ptr);
+        const slot = try m.find(s);
+        if (pos != m.state.streams[slot].pos) return error.KimiPosition;
+        return m.answer(try m.draw(s, m.logits(slot), pos, mask));
+    }
+
+    fn sendRunOne(m: *Exlr8Metal, slot: u32, token: u32) !void {
+        if (m.pair) |p| if (p.rank == 0) {
+            m.words.clearRetainingCapacity();
+            try m.words.appendSlice(m.a, &.{ slot, token });
+            try p.send(@intFromEnum(CmdKind.run_one), m.words.items);
+        };
+        try m.runLocal(&.{.{ .slot = slot, .rows = 1, .commit = true }}, &.{token});
+        m.state.advance(slot, 1, true, 1);
+    }
+
+    fn queueOne(ptr: *anyopaque, s: *lanes.Stream, feed: be.Feed, pos: u64) !u64 {
+        const m = self(ptr);
+        const slot = try m.find(s);
+        if (pos != @as(u64, m.state.streams[slot].pos) + 1) return error.KimiPosition;
+        const token = switch (feed) {
+            .value => |id| id,
+            .handle => |h| try read(ptr, h),
+        };
+        try m.sendRunOne(slot, token);
+        if (m.dspark != null) {
+            m.slots[slot].pending_abs_pos = @intCast(pos - 1);
+            m.slots[slot].pending_abs_row_off = 0;
+            m.slots[slot].pending_abs_rows = 1;
+        }
+        const is_greedy = if (s.sampling) |sm| sm.temperature <= 0 else true;
+        if (is_greedy) {
+            return m.answer(m.scratch.tokens.slice(u32, 1)[0]);
+        }
+        return m.answer(try m.draw(s, m.scratch.logits.slice(u16, m.model.c.vocab), pos, &.{}));
+    }
+
+    fn read(ptr: *anyopaque, handle: u64) !u32 {
+        const m = self(ptr);
+        const value = m.answers[handle % m.answers.len];
+        if (handle == 0 or value.handle != handle) return error.KimiStaleDraw;
+        return value.token;
+    }
+
+    fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) !void {
+        const m = self(ptr);
+        if (windows.len != out.len or windows.len > m.slots.len) return error.KimiWindow;
+        var segments: [8]family.round.Segment = undefined;
+        var ids: [gpu_rows]u32 = undefined;
+        var total: usize = 0;
+        for (windows, out, 0..) |w, o, i| {
+            const n = w.rows();
+            if (n > window or total + n > gpu_rows or w.parents != null or o.sampled.len != n or o.drafts.len != n - 1 or w.positions.len != n) return error.KimiWindow;
+            const slot = try m.find(w.stream);
+            for (segments[0..i]) |s| if (s.slot == slot) return error.KimiWindow;
+            for (w.positions, 0..) |p, row| if (p != @as(u64, m.state.streams[slot].pos) + row + 1) return error.KimiPosition;
+            segments[i] = .{ .slot = slot, .rows = @intCast(n), .commit = false };
+            ids[total] = w.pending;
+            if (w.held > 0) {
+                const d = m.dspark orelse return error.KimiNoDraftHead;
+                const hs = d.heldSlice(slot);
+                if (w.held > hs.len) return error.KimiWindow;
+                @memcpy(ids[total + 1 ..][0..w.held], hs[0..w.held]);
+                @memcpy(o.drafts[0..w.held], hs[0..w.held]);
+            }
+            if (w.tokens.len > 0) {
+                @memcpy(ids[total + 1 + w.held ..][0..w.tokens.len], w.tokens);
+                @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
+            }
+            m.slots[slot].start = m.state.streams[slot].pos;
+            m.slots[slot].first = total;
+            m.slots[slot].verified = n;
+            total += n;
+        }
+        try m.sendRun(segments[0..windows.len], ids[0..total]);
+        const vocab = m.model.c.vocab;
+        const all = m.scratch.logits.slice(u16, total * vocab);
+        const gpu_toks = m.scratch.tokens.slice(u32, total);
+        const words_n = (vocab + 31) / 32;
+        for (windows, out, segments[0..windows.len]) |w, o, segment| {
+            const is_greedy = if (w.stream.sampling) |sm| sm.temperature <= 0 else true;
+            for (o.sampled, 0..) |*sampled, r| {
+                const row = m.slots[segment.slot].first + r;
+                const mask = if (w.masks.len >= (r + 1) * words_n) w.masks[r * words_n ..][0..words_n] else &.{};
+                if (is_greedy and mask.len == 0) {
+                    sampled.* = gpu_toks[row];
+                } else {
+                    sampled.* = try m.draw(w.stream, all[row * vocab ..][0..vocab], w.positions[r], mask);
+                }
+            }
+            m.storeLast(segment.slot, m.slots[segment.slot].first + o.sampled.len - 1);
+            // Publish full window provisionally (keep rolls back if partial)
+            try m.sendAdvance(segment.slot, m.slots[segment.slot].start, @intCast(m.slots[segment.slot].verified), false, @intCast(o.sampled.len));
+            if (m.dspark != null) {
+                m.slots[segment.slot].pending_abs_pos = m.slots[segment.slot].start;
+                m.slots[segment.slot].pending_abs_row_off = @intCast(m.slots[segment.slot].first);
+                m.slots[segment.slot].pending_abs_rows = @intCast(o.sampled.len);
+            }
+        }
+    }
+
+    fn keep(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) !void {
+        const m = self(ptr);
+        if (windows.len != paths.len) return error.KimiWindow;
+        for (windows, paths) |w, path| {
+            const slot = try m.find(w.stream);
+            if (path.len == 0 or path.len > w.rows() or m.slots[slot].verified != w.rows()) return error.KimiWindow;
+            for (path, 0..) |p, i| if (p != i) return error.KimiTreeUnsupported;
+        }
+        for (windows, paths) |w, path| {
+            const slot = try m.find(w.stream);
+            m.storeLast(slot, m.slots[slot].first + path.len - 1);
+            try m.sendAdvance(slot, m.slots[slot].start, @intCast(m.slots[slot].verified), false, @intCast(path.len));
+            if (m.dspark != null) {
+                m.slots[slot].pending_abs_rows = @intCast(path.len);
+            }
+            m.slots[slot].verified = 0;
+        }
+    }
+
+    fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) !void {
+        const m = self(ptr);
+        const d = m.dspark orelse {
+            for (requests) |r| if (r.depth != 0) return error.KimiNoDraftHead;
+            return;
+        };
+        for (requests) |r| {
+            const slot = try m.find(r.stream);
+            var abs_pos = m.slots[slot].pending_abs_pos;
+            const abs_row_off = m.slots[slot].pending_abs_row_off;
+            var abs_rows = m.slots[slot].pending_abs_rows;
+            if (r.rows) |kept_rows| {
+                if (abs_rows > 0) {
+                    abs_pos = @intCast(r.start);
+                    abs_rows = @intCast(kept_rows.len);
+                }
+            }
+            m.slots[slot].pending_abs_rows = 0;
+
+            if (r.depth == 0) {
+                if (abs_rows > 0) try d.absorb(m.queue, &m.k, &m.exk, slot, abs_pos, abs_row_off, abs_rows);
+                d.clearHeld(slot);
+                continue;
+            }
+            const anchor_tok: u32 = if (r.rows != null)
+                r.follow[r.follow.len - 1]
+            else switch (r.first orelse return error.KimiNoFirstToken) {
+                .value => |id| id,
+                .handle => |h| try read(ptr, h),
+            };
+            const anchor_pos: u32 = m.state.streams[slot].pos;
+            const sample_opt: ?family.dspark.SampleOpts = if (r.stream.sampling) |sm|
+                if (sm.temperature > 0) .{ .temperature = @floatCast(sm.temperature), .seed = sm.seed, .uniformFn = lanes.sampling.uniform } else null
+            else
+                null;
+            const prop_depth: u32 = @min(r.depth, d.c.block_size);
+            _ = try d.absorbAndPropose(
+                m.queue,
+                &m.k,
+                &m.exk,
+                &m.model.head.?,
+                slot,
+                abs_pos,
+                abs_row_off,
+                abs_rows,
+                anchor_tok,
+                anchor_pos,
+                prop_depth,
+                sample_opt,
+            );
+        }
+    }
+
+    fn held(ptr: *anyopaque, s: *lanes.Stream, out: []u32) !void {
+        const m = self(ptr);
+        const d = m.dspark orelse {
+            if (out.len != 0) return error.KimiNoDraftHead;
+            return;
+        };
+        const slot = try m.find(s);
+        const hs = d.heldSlice(slot);
+        if (out.len > hs.len) return error.KimiWindow;
+        @memcpy(out, hs[0..out.len]);
+    }
+
+    fn probabilities(ptr: *anyopaque, s: *lanes.Stream, out: []f64) !bool {
+        const m = self(ptr);
+        const d = m.dspark orelse return false;
+        const slot = m.find(s) catch return false;
+        const conf = d.confSlice(slot);
+        if (out.len > conf.len) return false;
+        var reach: f64 = 1.0;
+        for (out, 0..) |*p, i| {
+            reach *= @as(f64, conf[i]);
+            p.* = reach;
+        }
+        return true;
+    }
+
+    fn release(ptr: *anyopaque, s: *lanes.Stream) void {
+        const m = self(ptr);
+        const slot = m.find(s) catch return;
+        m.sendReset(slot) catch {};
+        if (m.dspark) |d| d.reset(slot);
+        m.slots[slot] = .{};
+    }
+};
+
+fn greedy(values: []const f32) u32 {
+    var best: f32 = -std.math.inf(f32);
+    var id: u32 = 0;
+    for (values, 0..) |v, i| if (v > best) {
+        best = v;
+        id = @intCast(i);
+    };
+    return id;
+}
+
+const Host = struct {
+    a: A,
+    metal: *Exlr8Metal,
+    config: lanes.Config,
+    clock: lanes.backend.WallClock,
+    core: lanes.Engine,
+    host: api.LaneHost,
+    follower: ?std.Thread = null,
+    started: bool = false,
+
+    fn close(ptr: *anyopaque) void {
+        const h: *Host = @ptrCast(@alignCast(ptr));
+        if (h.started) h.host.stop();
+        if (h.follower) |th| {
+            if (h.metal.pair) |p| p.stopFollowing();
+            th.join();
+        }
+        h.core.deinit();
+        h.config.deinit(h.a);
+        h.metal.deinit();
+        h.a.destroy(h);
+    }
+
+    fn healthy(ptr: *anyopaque) bool {
+        const h: *Host = @ptrCast(@alignCast(ptr));
+        if (h.metal.pair) |p| if (p.failed()) return false;
+        return h.metal.healthy.load(.acquire);
+    }
+
+    fn readMemory(_: ?*anyopaque, reset_peak: bool) ?api.Memory {
+        return cache_fit.hostMemory(0, reset_peak);
+    }
+};
+
+fn followThread(h: *Host) void {
+    const pool = mtl.objc.Pool.push();
+    defer pool.pop();
+    h.metal.followLoop() catch |err| {
+        h.metal.healthy.store(false, .release);
+        std.log.err("kimi-exlr8 rank 1: following rank 0 ended: {s}", .{@errorName(err)});
+    };
+}
+
+fn words(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.FollowsPeer => "this Mac is rank 1 of the Kimi K3.1 EXLR8 pair: send requests to rank 0",
+        error.K31ContextLimit => family.config.dsa_config.limit_message,
+        error.KimiContextLimit => "Kimi: prompt plus reply exceeds configured --context",
+        else => null,
+    };
+}
+
+pub fn open(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
+    if (o.lanes == 0 or o.lanes > 8) {
+        problem.* = "Kimi EXLR8: --parallel must be 1 through 8";
+        return null;
+    }
+    const capacity: i64 = o.context orelse 16384;
+    if (capacity < 1 or capacity > 131072) {
+        problem.* = "Kimi EXLR8: --context must be 1 through 131072";
+        return null;
+    }
+
+    const drafter_dir = if (o.drafts) o.drafter else null;
+    const metal = Exlr8Metal.init(gpa, io, o.dir, o.speed_up, drafter_dir, o.lanes, @intCast(capacity)) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        problem.* = try std.fmt.allocPrint(a, "Kimi EXLR8: failed to open {s} ({s})", .{ o.dir, @errorName(err) });
+        return null;
+    };
+    errdefer metal.deinit();
+
+    const h = try gpa.create(Host);
+    errdefer gpa.destroy(h);
+
+    var facts = metal.facts();
+    facts.copy_drafts = o.drafts;
+    h.a = gpa;
+    h.metal = metal;
+    h.config = try lanes.Config.init(gpa, facts, verify_window, verify_window - 1);
+    errdefer h.config.deinit(gpa);
+    h.clock = .{ .io = io };
+    h.core = lanes.Engine.init(gpa, &h.config, metal.backend(), h.clock.clock());
+    errdefer h.core.deinit();
+    h.host = api.LaneHost.init(gpa, io, &h.core, .{
+        .benchmark_ranks = if (metal.pair != null) 2 else 1,
+        .name = "kimi_k31_exlr8",
+        .lanes = o.lanes,
+        .context_window = @intCast(capacity),
+        .prefill_step = gpu_rows,
+        .structures = false,
+        .thinking_budget = false,
+        .reasoning = true,
+        .prompt_cache = false,
+        .warm_turns = false,
+        .plain_only = !o.drafts,
+        .draft_sources = .{ .drafter = if (metal.dspark != null) .{ .kind = "DSpark", .name = o.drafter_name orelse drafter_dir.? } else null },
+    });
+    h.host.info_.answer_limit = false;
+    h.host.info_.loop_guard = false;
+    h.host.explain = .{ .text = words };
+    h.host.memory = .{ .ctx = h, .read = Host.readMemory };
+    h.host.health = .{ .ctx = h, .read = Host.healthy };
+    h.follower = null;
+    h.started = false;
+
+    try h.host.start();
+    h.started = true;
+    errdefer h.host.stop();
+
+    if (metal.rank() == 1) {
+        h.follower = try std.Thread.spawn(.{ .stack_size = 16 << 20 }, followThread, .{h});
+    }
+    return .{ .engine = h.host.engine(), .close = Host.close, .ctx = h };
+}

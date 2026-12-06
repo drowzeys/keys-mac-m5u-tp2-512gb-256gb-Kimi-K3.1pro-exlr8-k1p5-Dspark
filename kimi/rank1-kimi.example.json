@@ -1,0 +1,18 @@
+{
+  "rank": 1,
+  "library": "/path/to/libmcdma-fabric.dylib",
+  "links": [
+    {
+      "peer": 0,
+      "devices": ["rdma_en2", "rdma_en3", "rdma_en4", "rdma_en5"],
+      "vias": [
+        "en2/169.254.1.1",
+        "en3/169.254.2.1",
+        "en4/169.254.3.1",
+        "en5/169.254.4.1"
+      ],
+      "port": 9120,
+      "name": "kimik31"
+    }
+  ]
+}
