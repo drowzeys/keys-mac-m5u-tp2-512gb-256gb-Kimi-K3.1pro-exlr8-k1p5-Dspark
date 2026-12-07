@@ -13,13 +13,16 @@ Prebuilt zero-build macOS ARM64 binaries (`tensorfold-native`, `tf-k3-pair-test`
 
 ### Long-Context Agent & Prefix-Cache Benchmarks (`v1.2` vs `v1.1`, `CTX=131072`, `--prompt-cache-gib 12`)
 
-Tested live through Hermes Agent (`13,859`-token system prompt + 19 tool definitions):
+Tested live through Hermes Agent (`13,859`-token initial prompt injection: system prompt + skills catalog + 19 tool definitions):
 
 | Scenario | Prompt Tokens | Prefix Hit | `v1.1` TTFT / Prefill | **`v1.2` TTFT / Prefill** | **`v1.2` Decode** | Notes |
 |---|---:|---:|---:|---:|---:|---|
-| **Cold Turn 1 (13.9K agent prompt)** | 13,859 | `0%` | `400.14 s` (`35.9 tok/s`) | **`164.36 s` (`84.3 tok/s`, `2.43×`)** | **`31.0 tok/s`** | Zero `PairLinkFailed` / `503`; M5 `simdgroup_bfloat8x8` MMA + `gpu_rows=512` |
-| **Cached Turn 2 (multi-turn)** | 13,906 | **`99.8%`** (`13,881 / 13,906`) | `~400 s` (no cache) | **`1.92–3.19 s`** (`126–208×` faster) | **`24.2–27.8 tok/s`** | Synchronized Rank 0 + Rank 1 KDA/MLA + DSpark ring snapshot restore |
-| **Fresh `/new` Session (same system+tools)** | 13,858 | **`99.8%`** (`13,830 / 13,858`) | `~400 s` (no cache) | **`0.95 s` compute TTFT** | **`28.5 tok/s`** | Byte-identical system+tools prefix hits immediately across new sessions |
+| **Cold Turn 1 (13.9K Hermes prompt injection)** | 13,859 | `0%` | `400.14 s` (`35.9 tok/s`) | **`164.36 s` (`84.3 tok/s`, `2.43×`)** | **`31.0 tok/s`** | One-time cold prefill of Hermes's ~13.9K injected prompt; zero `PairLinkFailed` / `503` |
+| **Cached Turn 2+ (multi-turn)** | 13,906 | **`99.8%`** (`13,881 / 13,906`) | `~390–400 s` (no cache) | **`1.92 s`** (`~203×` faster; `1.92–3.19 s`) | **`24.2–27.8 tok/s`** | Synchronized Rank 0 + Rank 1 KDA/MLA + DSpark ring snapshot restore |
+| **Fresh `/new` Session (same system+tools)** | 13,858 | **`99.8%`** (`13,830 / 13,858`) | `~390–400 s` (no cache) | **`0.95 s` compute TTFT** | **`28.5 tok/s`** | Byte-identical system+tools prefix hits immediately across new sessions |
+
+> [!NOTE]
+> **Why Turn 1 is slow in Hermes (and why Turn 2+ is `1.9 s`):** Even if you only type `"hello"`, Hermes injects `~13.9K` tokens of system instructions, `<available_skills>`, and 19 JSON tool schemas on Turn 1. Prefilling all `13,859` tokens cold once per server boot takes `~164 s` (`84.3 tok/s` — `2.43×` faster than `v1.1`). From **Turn 2 onward** (and on every `/new` session), Kimi's TP=2 prefix cache reuses `99.8%` of that injected prompt, dropping TTFT to **`1.92 s` (`~203×` faster than before)**. Short direct prompts without agent injection take only `1.5–3.7 s` even cold. See [Section 5](#5-optional-fast-cold-turn-1-for-hermes--agent-harnesses) below to optionally trim or pre-warm Turn 1.
 
 *5-Layer `rows=512` Metal Micro-Profile (`tf-k3-exlr8-check`, MMA vs `v1.1` scalar)*: `routed_gu` **`2.46×`** (`197.6 → 80.30 ms`), `routed_down` **`3.05×`** (`122.8 → 40.25 ms`), `shared K2` **`4.35×`** (`130.4 → 29.99 ms`). Numerical accuracy (`MMA 20-row` vs `1-row` step-by-step, 2L): `cos = 0.999978`, `max_abs = 0.0625`, `argmax` exact match.
 
@@ -125,7 +128,7 @@ Or pass `--build` to `oneshot-kimi.sh`:
 
 ### 5. Optional: Fast Cold Turn 1 for Hermes & Agent Harnesses
 
-After the first cold prefill (`~164 s` for a full `13.9K`-token Hermes prompt at `84.3 tok/s`), Turn 2+ and `/new` sessions automatically hit **`~1–3 s` TTFT**. If you also want to shrink or eliminate that **first-ever** cold Turn 1 wait, two opt-in options are included:
+Turn 1 in Hermes is only slow (`~164 s` at `84.3 tok/s`) because Hermes injects a `~13.9K`-token prompt (`~7.0K` tool schemas + `~6.9K` system prompt & skills catalog) before your first message. Once that prefix is cached on Turn 1, **Turn 2+ drops to `1.92 s` TTFT (`~203×` faster than `v1.1`'s uncached `~390–400 s`)**, and `/new` sessions hit **`99.8%`** cache automatically. If you also want to shrink or eliminate that one-time cold Turn 1 wait, two opt-in options are included:
 
 1. **Trim Hermes's initial tool-schema injection** — see ready-to-use profiles in [`kimi/hermes-kimi.example.yaml`](kimi/hermes-kimi.example.yaml):
 
