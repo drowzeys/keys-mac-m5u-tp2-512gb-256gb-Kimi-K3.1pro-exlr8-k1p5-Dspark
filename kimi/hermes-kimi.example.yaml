@@ -1,0 +1,101 @@
+# Optional Hermes Agent configuration for Kimi-K3.1-Pro (TP=2 Mac Studio, v1.2+)
+# Merge the relevant sections into ~/.hermes/config.yaml and replace <MAC_A_IP>
+# with your Rank 0 (512 GB) Mac Studio IP.
+#
+# Notes:
+# - Kimi XTML supports reasoning_effort in ["max", "high", "medium", "low", "none"]
+#   (do NOT use "xhigh").
+# - Keep system prompts & tool schemas deterministic across sessions so /new
+#   hits ~99.8% TP=2 prefix cache (0.95-3.19s TTFT after a single warm turn).
+
+model:
+  default: kimi-k3.1-pro
+  provider: custom:kimi-k31
+  base_url: http://<MAC_A_IP>:8050/v1
+  api_key: EMPTY
+  max_tokens: 16384
+  context_length: 131072
+  api_mode: chat_completions
+  extra_body:
+    temperature: 0.6
+    top_p: 0.95
+    top_k: 20
+    repetition_penalty: 1.0
+    chat_template_kwargs:
+      thinking: false
+      enable_thinking: false
+
+custom_providers:
+  - name: kimi-k31
+    base_url: http://<MAC_A_IP>:8050/v1
+    api_key: EMPTY
+    api_mode: chat_completions
+    extra_body:
+      temperature: 0.6
+      top_p: 0.95
+      top_k: 20
+      repetition_penalty: 1.0
+      chat_template_kwargs:
+        thinking: false
+        enable_thinking: false
+    models:
+      kimi-k3.1-pro: {}
+    models_discovered: true
+
+agent:
+  reasoning_effort: high
+  # ---------------------------------------------------------------------------
+  # OPTIONAL FAST COLD-START PROFILES (pick ONE to trim initial Turn 1 prefill)
+  # Default Hermes (~13.9K tok): ~164s cold Turn 1, 1-3s Turn 2+ and /new.
+  # ---------------------------------------------------------------------------
+
+  # [Option B] Disable unused heavy toolsets (~2,200 tok saved, ~26s faster cold Turn 1):
+  # disabled_toolsets:
+  #   - clarify
+  #   - browser
+  #   - vision
+  #   - image_gen
+  #   - tts
+  #   - cronjob
+  #   - computer_use
+  #   - session_search
+  #   - todo
+  #   - code_execution
+  #   - delegation
+  #   - kanban
+  #   - connections
+
+# [Option A — Recommended] Keep ALL tools callable on-demand via tool_search/describe/call,
+# while keeping core coding/web/memory schemas eager (~3,400 tok saved, ~40s faster cold Turn 1):
+# tools:
+#   tool_search:
+#     enabled: "on"
+#     listing: "off"
+#     search_default_limit: 5
+#     max_search_limit: 20
+#     defer:
+#       - computer_use
+#       - delegate_task
+#       - execute_code
+#       - manage_connections
+#       - process_manage
+#       - session_search
+#       - skill_manage
+#       - skill_view
+#       - skills_list
+#       - text_to_speech
+#       - todo_list
+#       - vision_analyze
+#       - image_generate
+#       - cronjob_manage
+#       - browser_cdp
+#       - browser_exec
+#       - browser_dialog
+#       - browser_vault
+
+# [Option C] Ultra-slim coding profile — drops tool schemas from ~6,978 tok to ~2,952 tok
+# (~4,026 tok saved, ~48s faster cold Turn 1; use [terminal, file] for ~2,468 tok / ~54s faster):
+# toolsets:
+#   - terminal
+#   - file
+#   - web

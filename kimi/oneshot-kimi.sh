@@ -14,6 +14,7 @@
 #   --port PORT            OpenAI API port on Mac A (default: 8050)
 #   --context TOKENS       Context window (default: 131072; DSA sparse activates > 2048; max 1048576)
 #   --prompt-cache-gib GIB Prefix-cache snapshot budget in GiB (default: 12; 0 to disable)
+#   --warm-file PATH       Optional system-prompt (.txt/.md) or OpenAI payload (.json) to pre-warm TP=2 cache on start
 #   --update               Force re-download of prebuilt release binaries
 #   --build                Build tensorfold-native from source (Zig 0.17+ & Xcode) instead of downloading release binary
 #   --download             Download checkpoints from Hugging Face (kindlingai/Kimi-K3.1-Pro-exlr8-k1p5 + Inferact/Kimi-K3.1-Pro-DSpark)
@@ -32,6 +33,7 @@ BIN_DIR="${BIN_DIR:-$HOME/.local/opt/kimi-exlr8}"
 PORT="${PORT:-8050}"
 CTX="${CTX:-131072}"
 PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-12}"
+WARM_FILE="${WARM_FILE:-}"
 DO_BUILD=0
 DO_UPDATE=0
 DO_DOWNLOAD=0
@@ -46,11 +48,12 @@ while [[ $# -gt 0 ]]; do
     --port) PORT="$2"; shift 2 ;;
     --context) CTX="$2"; shift 2 ;;
     --prompt-cache-gib) PROMPT_CACHE_GIB="$2"; shift 2 ;;
+    --warm-file) WARM_FILE="$2"; shift 2 ;;
     --update) DO_UPDATE=1; shift ;;
     --build) DO_BUILD=1; shift ;;
     --download) DO_DOWNLOAD=1; shift ;;
     --run) RUN_MODE="$2"; shift 2 ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
     *) echo "Unknown flag: $1"; exit 1 ;;
   esac
 done
@@ -116,10 +119,18 @@ if ! ssh -o BatchMode=yes "$PEER" "test -f '$BIN_DIR/rank1-kimi.json'"; then
   exit 1
 fi
 
-# 4. Launch server (and optionally benchmark)
+# 4. Launch server (and optionally pre-warm prefix cache or benchmark)
 echo "[4/4] Starting TP=2 server ($MODEL_DIR + DSpark=$DRAFTER_DIR, ctx=$CTX, cache=${PROMPT_CACHE_GIB}GiB)..."
 MAC_B="$PEER" MODEL="$MODEL_DIR" DRAFTER="$DRAFTER_DIR" BIN_DIR="$BIN_DIR" PORT="$PORT" CTX="$CTX" PROMPT_CACHE_GIB="$PROMPT_CACHE_GIB" \
   bash "$SCRIPT_DIR/run_kimi_pair.sh"
+
+if [[ -n "$WARM_FILE" ]]; then
+  if [[ "$WARM_FILE" == *.json ]]; then
+    python3 "$SCRIPT_DIR/warm_prefix.py" --url "http://127.0.0.1:$PORT/v1" --payload-json "$WARM_FILE"
+  else
+    python3 "$SCRIPT_DIR/warm_prefix.py" --url "http://127.0.0.1:$PORT/v1" --system-file "$WARM_FILE"
+  fi
+fi
 
 if [[ "$RUN_MODE" == "bench" ]]; then
   python3 "$SCRIPT_DIR/bench_kimi_server.py" "http://127.0.0.1:$PORT/v1/chat/completions"

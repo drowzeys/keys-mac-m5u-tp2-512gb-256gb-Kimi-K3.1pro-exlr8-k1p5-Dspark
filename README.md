@@ -123,6 +123,26 @@ Or pass `--build` to `oneshot-kimi.sh`:
 - `DRAFTER=none`: Disable DSpark and run with context-copy drafting only.
 - **OpenAI / Agent Clients (e.g., Hermes)**: Point your client at `http://<MAC_A_IP>:8050/v1`, model `kimi-k3.1-pro`, `reasoning_effort` in `["max", "high", "medium", "low", "none"]` (avoid `xhigh`), and keep system prompts + tool schemas deterministic across sessions so `/new` hits **99.8% prefix cache** (`~1–3 s` TTFT). If launching from a 3rd controller host over SSH, run `run_kimi_pair.sh` inside a persistent `tmux` session so macOS Local Network / TB5 RDMA session permissions stay active.
 
+### 5. Optional: Fast Cold Turn 1 for Hermes & Agent Harnesses
+
+After the first cold prefill (`~164 s` for a full `13.9K`-token Hermes prompt at `84.3 tok/s`), Turn 2+ and `/new` sessions automatically hit **`~1–3 s` TTFT**. If you also want to shrink or eliminate that **first-ever** cold Turn 1 wait, two opt-in options are included:
+
+1. **Trim Hermes's initial tool-schema injection** — see ready-to-use profiles in [`kimi/hermes-kimi.example.yaml`](kimi/hermes-kimi.example.yaml):
+
+| Hermes Profile | Tool Schema Tokens | Saved vs Default | Est. Cold Turn 1 (`84.3 t/s`) | Capabilities |
+|---|---:|---:|---:|---|
+| **Default Hermes (`hermes-cli`)** | `~6,978` tok | — | `~164 s` (13.9K total) | All 17 eager + default deferred tools |
+| **Option A — `tools.tool_search.defer` + `listing: off`** *(Recommended)* | **`~3,580` tok** | **`-3,398` tok** | **`~124 s`** (`-40 s`) | **All tools still callable on-demand** via `tool_search`/`tool_call`; core coding/web/memory eager |
+| **Option B — `agent.disabled_toolsets`** | `~4,770` tok | `-2,208` tok | `~138 s` (`-26 s`) | Cleanly removes unused toolsets (`browser`, `vision`, `tts`, `cronjob`, etc.) |
+| **Option C — `toolsets: [terminal, file, web]`** | **`~2,952` tok** | **`-4,026` tok** | **`~116 s`** (`-48 s`) | Fast coding + web profile (`[terminal, file]` drops to `~2,468` tok / `-54 s`) |
+
+2. **Pre-warm the TP=2 prefix cache at server boot** (`~1–3 s` TTFT even on your first human Turn 1):
+   - Pass `--warm-file PATH` (a `.txt`/`.md` system prompt or `.json` OpenAI chat-completions payload) to `oneshot-kimi.sh`:
+     ```bash
+     ./kimi/oneshot-kimi.sh --peer USER@MAC_B --warm-file /path/to/system_or_payload.json --run serve
+     ```
+   - Or run [`kimi/warm_prefix.py`](kimi/warm_prefix.py) standalone (or send one `hermes chat -q "ping"` after boot) to warm the prefix cache in the background before your first interactive turn.
+
 ---
 
 ## Credits & License
