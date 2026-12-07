@@ -185,6 +185,27 @@ inline void k3_pmul1x_fma_i16(thread const ushort2 (&u)[4], short2 lo, short2 hi
   acc.y += int(u[3].x) * int(hi.x) + int(u[3].y) * int(hi.y);
 }
 
+// Decode lane's 8 signed weights directly into a 16x16 row-major bfloat TG tile ws[k][c] scaled by sc.
+template <uint K2>
+inline void k3_pmul1x_decode_bf16_tile(const device uint* tile, PmulLane<K2> pl, uint r0, uint c0, float sc,
+                                       threadgroup bfloat* ws) {
+  const uint w0 = tile[pl.a];
+  const uint bits32 = (K2 == 3u) ? ((w0 << pl.b0) | (tile[pl.a1] >> pl.rs))
+                                 : (pl.b0 ? ((w0 << 16u) | (tile[pl.a1] >> 16u)) : w0);
+  for (uint q = 0u; q < 4u; ++q) {
+    const uint st = (K2 == 4u && q == 3u) ? (bits32 & 0xFFFFFu) : ((bits32 << (K2 * q)) >> 12u);
+    const uint m1 = st * PMUL1X_1;
+    const uint m2 = st * PMUL1X_2;
+    const uint a1 = (m1 & 0x00FF00FFu) + ((m1 >> 8u) & 0x00FF00FFu);
+    const uint a2 = (m2 & 0x00FF00FFu) + ((m2 >> 8u) & 0x00FF00FFu);
+    const ushort2 u = (K2 == 4u) ? as_type<ushort2>(a1 + rotate(a2, 16u)) : (as_type<ushort2>(a1) + as_type<ushort2>(a2).yx);
+    const uint rr = r0 + ((q & 1u) ? 8u : 0u);
+    const uint cc = c0 + ((q >= 2u) ? 8u : 0u);
+    ws[rr * 16u + cc] = bfloat(float(int(u.x) - 510) * sc);
+    ws[(rr + 1u) * 16u + cc] = bfloat(float(int(u.y) - 510) * sc);
+  }
+}
+
 // Decode lane's 8 signed weights (s - 510) using hoisted 2-word extraction + 32-bit SWAR (for multi-row RP>1 prefill & draft verify).
 template <uint K2>
 inline void k3_pmul1x_decode_fast(const device uint* tile, PmulLane<K2> pl, uint lane, thread float (&w)[8]) {
@@ -374,6 +395,7 @@ kernel void k3_exlr8_routed_gu_r1_epi(device const float* part [[buffer(0)]], de
 }
 
 // Multi-row (prefill) routed K=1.5 Gate+Up+SiTU+down_rot (RP=4, 256 threads/TG).
+// Multi-row (prefill) routed K=1.5 Gate+Up using Apple M5 simdgroup_bfloat8x8 MMA (RP=8 or 16, 256 threads/TG).
 template <int RP>
 kernel void k3_exlr8_routed_gu_many(device const float* X_rot [[buffer(0)]], device const uint* gate_trellis [[buffer(1)]],
                                     device const uint* up_trellis [[buffer(2)]], device const half* gate_su [[buffer(3)]],
@@ -385,6 +407,7 @@ kernel void k3_exlr8_routed_gu_many(device const float* X_rot [[buffer(0)]], dev
                                     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                                     uint lane [[thread_index_in_simdgroup]]) {
   if (tg.y >= nslots[0]) return;
+  constexpr int MR = RP / 8;
   const uint lh = tg.x;
   const uint gh = a.half_offset + lh;
   const uint e = slots[3u * tg.y];
@@ -402,9 +425,20 @@ kernel void k3_exlr8_routed_gu_many(device const float* X_rot [[buffer(0)]], dev
   const uint c0 = lane >> 2;
   const PmulLane<3u> pl = PmulLane<3u>::make(lane);
 
-  threadgroup float xs[RP * 128];
-  threadgroup float zg[RP * 128];
-  threadgroup float zu[RP * 128];
+  threadgroup union {
+    struct {
+      bfloat xs[RP * 128];
+      bfloat ws[8 * 256];
+    } in;
+    struct {
+      float zg[RP * 128];
+      float zu[RP * 128];
+    } out;
+  } smem;
+  threadgroup bfloat* xs = smem.in.xs;
+  threadgroup bfloat* ws_sg = smem.in.ws + sg * 256u;
+  threadgroup float* zg = smem.out.zg;
+  threadgroup float* zu = smem.out.zu;
 
   for (uint p0 = 0u; p0 < count; p0 += uint(RP)) {
     const uint rn = min(uint(RP), count - p0);
@@ -413,68 +447,68 @@ kernel void k3_exlr8_routed_gu_many(device const float* X_rot [[buffer(0)]], dev
       rows_idx[r] = uint(r) < rn ? (pairs[first + p0 + uint(r)] / a.topk) : 0u;
     }
 
-    float tot_g[2][RP], tot_u[2][RP];
-    for (int r = 0; r < RP; ++r) {
-      tot_g[0][r] = tot_g[1][r] = 0.0f;
-      tot_u[0][r] = tot_u[1][r] = 0.0f;
+    simdgroup_float8x8 tot_g[MR][2], tot_u[MR][2];
+    for (int m = 0; m < MR; ++m) {
+      tot_g[m][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      tot_g[m][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      tot_u[m][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      tot_u[m][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
 
     for (uint ib = 0u; ib < B; ++ib) {
-      for (uint i = tid; i < rn * 128u; i += 256u) {
+      for (uint i = tid; i < uint(RP) * 128u; i += 256u) {
         const uint rr = i >> 7;
-        xs[i] = X_rot[ulong(rows_idx[rr]) * a.H + ib * 128u + (i & 127u)];
+        xs[i] = rr < rn ? bfloat(X_rot[ulong(rows_idx[rr]) * a.H + ib * 128u + (i & 127u)]) : bfloat(0.0f);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
-      float pg[2][RP], pu[2][RP];
-      for (int r = 0; r < RP; ++r) {
-        pg[0][r] = pg[1][r] = 0.0f;
-        pu[0][r] = pu[1][r] = 0.0f;
-      }
-
-      for (uint k8 = 0u; k8 < 8u; ++k8) {
-        const ulong t_off = ulong((ib * 8u + k8) * 8u + sg) * NW;
-        float wg[8], wu[8];
-        k3_pmul1x_decode_fast<3u>(gbase + t_off, pl, lane, wg);
-        k3_pmul1x_decode_fast<3u>(ubase + t_off, pl, lane, wu);
-        for (int r = 0; r < RP; ++r) {
-          if (uint(r) >= rn) break;
-          const threadgroup float* xp = xs + uint(r) * 128u + 16u * k8 + r0;
-          const float2 lo = *reinterpret_cast<const threadgroup float2*>(xp);
-          const float2 hi = *reinterpret_cast<const threadgroup float2*>(xp + 8);
-          pg[0][r] = fma(wg[3], hi.y, fma(wg[2], hi.x, fma(wg[1], lo.y, fma(wg[0], lo.x, pg[0][r]))));
-          pg[1][r] = fma(wg[7], hi.y, fma(wg[6], hi.x, fma(wg[5], lo.y, fma(wg[4], lo.x, pg[1][r]))));
-          pu[0][r] = fma(wu[3], hi.y, fma(wu[2], hi.x, fma(wu[1], lo.y, fma(wu[0], lo.x, pu[0][r]))));
-          pu[1][r] = fma(wu[7], hi.y, fma(wu[6], hi.x, fma(wu[5], lo.y, fma(wu[4], lo.x, pu[1][r]))));
-        }
-      }
-
       const float sg_b = float(gsu[ib]);
       const float su_b = float(usu[ib]);
-      for (int r = 0; r < RP; ++r) {
-        tot_g[0][r] = fma(sg_b, pg[0][r], tot_g[0][r]);
-        tot_g[1][r] = fma(sg_b, pg[1][r], tot_g[1][r]);
-        tot_u[0][r] = fma(su_b, pu[0][r], tot_u[0][r]);
-        tot_u[1][r] = fma(su_b, pu[1][r], tot_u[1][r]);
+      for (uint k8 = 0u; k8 < 8u; ++k8) {
+        const ulong t_off = ulong((ib * 8u + k8) * 8u + sg) * NW;
+        simdgroup_bfloat8x8 ma0[MR], ma1[MR], mb0, mb1;
+        for (int m = 0; m < MR; ++m) {
+          simdgroup_load(ma0[m], xs + uint(m * 8) * 128u + 16u * k8 + 0u, 128u);
+          simdgroup_load(ma1[m], xs + uint(m * 8) * 128u + 16u * k8 + 8u, 128u);
+        }
+        k3_pmul1x_decode_bf16_tile<3u>(gbase + t_off, pl, r0, c0, sg_b, ws_sg);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_load(mb0, ws_sg + 0u, 16u);
+        simdgroup_load(mb1, ws_sg + 8u, 16u);
+        for (int m = 0; m < MR; ++m) {
+          simdgroup_multiply_accumulate(tot_g[m][0], ma0[m], mb0, tot_g[m][0]);
+          simdgroup_multiply_accumulate(tot_g[m][1], ma0[m], mb1, tot_g[m][1]);
+        }
+        simdgroup_load(mb0, ws_sg + 8u * 16u + 0u, 16u);
+        simdgroup_load(mb1, ws_sg + 8u * 16u + 8u, 16u);
+        for (int m = 0; m < MR; ++m) {
+          simdgroup_multiply_accumulate(tot_g[m][0], ma1[m], mb0, tot_g[m][0]);
+          simdgroup_multiply_accumulate(tot_g[m][1], ma1[m], mb1, tot_g[m][1]);
+        }
+
+        k3_pmul1x_decode_bf16_tile<3u>(ubase + t_off, pl, r0, c0, su_b, ws_sg);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_load(mb0, ws_sg + 0u, 16u);
+        simdgroup_load(mb1, ws_sg + 8u, 16u);
+        for (int m = 0; m < MR; ++m) {
+          simdgroup_multiply_accumulate(tot_u[m][0], ma0[m], mb0, tot_u[m][0]);
+          simdgroup_multiply_accumulate(tot_u[m][1], ma0[m], mb1, tot_u[m][1]);
+        }
+        simdgroup_load(mb0, ws_sg + 8u * 16u + 0u, 16u);
+        simdgroup_load(mb1, ws_sg + 8u * 16u + 8u, 16u);
+        for (int m = 0; m < MR; ++m) {
+          simdgroup_multiply_accumulate(tot_u[m][0], ma1[m], mb0, tot_u[m][0]);
+          simdgroup_multiply_accumulate(tot_u[m][1], ma1[m], mb1, tot_u[m][1]);
+        }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    for (int r = 0; r < RP; ++r) {
-      if (uint(r) >= rn) break;
-      for (int c = 0; c < 2; ++c) {
-        float vg = tot_g[c][r];
-        vg += simd_shuffle_xor(vg, ushort(1));
-        vg += simd_shuffle_xor(vg, ushort(2));
-        float vu = tot_u[c][r];
-        vu += simd_shuffle_xor(vu, ushort(1));
-        vu += simd_shuffle_xor(vu, ushort(2));
-        if ((lane & 3u) == 0u) {
-          const uint idx = uint(r) * 128u + 16u * sg + c0 + 8u * uint(c);
-          zg[idx] = vg;
-          zu[idx] = vu;
-        }
-      }
+    for (int m = 0; m < MR; ++m) {
+      simdgroup_store(tot_g[m][0], zg + uint(m * 8) * 128u + 16u * sg + 0u, 128u);
+      simdgroup_store(tot_g[m][1], zg + uint(m * 8) * 128u + 16u * sg + 8u, 128u);
+      simdgroup_store(tot_u[m][0], zu + uint(m * 8) * 128u + 16u * sg + 0u, 128u);
+      simdgroup_store(tot_u[m][1], zu + uint(m * 8) * 128u + 16u * sg + 8u, 128u);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -551,7 +585,7 @@ kernel void k3_exlr8_routed_down_r1(device const short* act_rot [[buffer(0)]], d
   }
 }
 
-// Multi-row (prefill) routed K=1.5 Down projection (RP=4, 256 threads/TG).
+// Multi-row (prefill) routed K=1.5 Down projection using Apple M5 simdgroup_bfloat8x8 MMA (RP=8 or 16, 256 threads/TG).
 template <int RP>
 kernel void k3_exlr8_routed_down_many(device const float* act_rot [[buffer(0)]], device const uint* down_trellis [[buffer(1)]],
                                       device const uint* slots [[buffer(2)]], device const uint* nslots [[buffer(3)]],
@@ -559,6 +593,7 @@ kernel void k3_exlr8_routed_down_many(device const float* act_rot [[buffer(0)]],
                                       uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   if (tg.y >= nslots[0]) return;
+  constexpr int MR = RP / 8;
   const uint ob = tg.x;
   const uint e = slots[3u * tg.y];
   const uint first = slots[3u * tg.y + 1u];
@@ -569,46 +604,59 @@ kernel void k3_exlr8_routed_down_many(device const float* act_rot [[buffer(0)]],
   const uint c0 = lane >> 2;
   const PmulLane<3u> pl = PmulLane<3u>::make(lane);
 
-  threadgroup float xs[RP * 128];
-  threadgroup float zs[RP * 128];
+  threadgroup union {
+    struct {
+      bfloat xs[RP * 128];
+      bfloat ws[8 * 256];
+    } in;
+    float zs[RP * 128];
+  } smem;
+  threadgroup bfloat* xs = smem.in.xs;
+  threadgroup bfloat* ws_sg = smem.in.ws + sg * 256u;
+  threadgroup float* zs = smem.zs;
 
   for (uint p0 = 0u; p0 < count; p0 += uint(RP)) {
     const uint rn = min(uint(RP), count - p0);
-    float tot[2][RP];
-    for (int r = 0; r < RP; ++r) tot[0][r] = tot[1][r] = 0.0f;
+    simdgroup_float8x8 tot[MR][2];
+    for (int m = 0; m < MR; ++m) {
+      tot[m][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      tot[m][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
 
     for (uint lh = 0u; lh < a.owned_halves; ++lh) {
-      for (uint i = tid; i < rn * 128u; i += 256u) {
+      for (uint i = tid; i < uint(RP) * 128u; i += 256u) {
         const uint rr = i >> 7;
-        xs[i] = act_rot[ulong(first + p0 + rr) * (a.owned_halves * 128u) + lh * 128u + (i & 127u)];
+        xs[i] = rr < rn ? bfloat(act_rot[ulong(first + p0 + rr) * (a.owned_halves * 128u) + lh * 128u + (i & 127u)]) : bfloat(0.0f);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
       const ulong blk_off = (ulong(e * a.owned_halves + lh) * B + ob) * 64u * NW;
       const device uint* blk = down_trellis + blk_off;
       for (uint r8 = 0u; r8 < 8u; ++r8) {
-        float w[8];
-        k3_pmul1x_decode_fast<3u>(blk + ulong(r8 * 8u + sg) * NW, pl, lane, w);
-        for (int r = 0; r < RP; ++r) {
-          if (uint(r) >= rn) break;
-          const threadgroup float* xp = xs + uint(r) * 128u + 16u * r8 + r0;
-          const float2 lo = *reinterpret_cast<const threadgroup float2*>(xp);
-          const float2 hi = *reinterpret_cast<const threadgroup float2*>(xp + 8);
-          tot[0][r] = fma(w[3], hi.y, fma(w[2], hi.x, fma(w[1], lo.y, fma(w[0], lo.x, tot[0][r]))));
-          tot[1][r] = fma(w[7], hi.y, fma(w[6], hi.x, fma(w[5], lo.y, fma(w[4], lo.x, tot[1][r]))));
+        k3_pmul1x_decode_bf16_tile<3u>(blk + ulong(r8 * 8u + sg) * NW, pl, r0, c0, 1.0f, ws_sg);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_bfloat8x8 ma0, ma1, mb0, mb1;
+        simdgroup_load(mb0, ws_sg + 0u, 16u);
+        simdgroup_load(mb1, ws_sg + 8u, 16u);
+        for (int m = 0; m < MR; ++m) {
+          simdgroup_load(ma0, xs + uint(m * 8) * 128u + 16u * r8 + 0u, 128u);
+          simdgroup_multiply_accumulate(tot[m][0], ma0, mb0, tot[m][0]);
+          simdgroup_multiply_accumulate(tot[m][1], ma0, mb1, tot[m][1]);
+        }
+        simdgroup_load(mb0, ws_sg + 8u * 16u + 0u, 16u);
+        simdgroup_load(mb1, ws_sg + 8u * 16u + 8u, 16u);
+        for (int m = 0; m < MR; ++m) {
+          simdgroup_load(ma1, xs + uint(m * 8) * 128u + 16u * r8 + 8u, 128u);
+          simdgroup_multiply_accumulate(tot[m][0], ma1, mb0, tot[m][0]);
+          simdgroup_multiply_accumulate(tot[m][1], ma1, mb1, tot[m][1]);
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    for (int r = 0; r < RP; ++r) {
-      if (uint(r) >= rn) break;
-      for (int c = 0; c < 2; ++c) {
-        float v = tot[c][r];
-        v += simd_shuffle_xor(v, ushort(1));
-        v += simd_shuffle_xor(v, ushort(2));
-        if ((lane & 3u) == 0u) zs[uint(r) * 128u + 16u * sg + c0 + 8u * uint(c)] = v;
-      }
+    for (int m = 0; m < MR; ++m) {
+      simdgroup_store(tot[m][0], zs + uint(m * 8) * 128u + 16u * sg + 0u, 128u);
+      simdgroup_store(tot[m][1], zs + uint(m * 8) * 128u + 16u * sg + 8u, 128u);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -772,20 +820,22 @@ kernel void k3_exlr8_shared_gu_r1_epi(device const float* part [[buffer(0)]], de
   if (lane == 0u) reinterpret_cast<device float*>(arow + a.I)[h] = amax * (1.0f / 32767.0f);
 }
 
-// Multi-row (prefill) Shared K=2.0 Gate+Up (RP=4, 512 threads/TG).
+// Multi-row (prefill) Shared K=2.0 Gate+Up using Apple M5 simdgroup_bfloat8x8 MMA: 2D grid (I/128, ceil(rows/RP), 1), 256 threads/TG.
 template <int RP>
 kernel void k3_exlr8_shared_gu_many(device const float* X_rot [[buffer(0)]], device const uint* gate_trellis [[buffer(1)]],
                                     device const uint* up_trellis [[buffer(2)]], device const half* gate_su [[buffer(3)]],
                                     device const half* gate_svh [[buffer(4)]], device const half* up_su [[buffer(5)]],
                                     device const half* up_svh [[buffer(6)]], device const half* down_suh [[buffer(7)]],
                                     device float* act_rot [[buffer(8)]], constant Exlr8SharedArgs& a [[buffer(9)]],
-                                    uint tg_x [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                                    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  const uint h = tg_x;
+  constexpr int MR = RP / 8;
+  const uint h = tg.x;
+  const uint r_base = tg.y * uint(RP);
+  if (r_base >= a.rows) return;
+  const uint rn = min(uint(RP), a.rows - r_base);
   const uint B = a.H / 128u;
   constexpr uint NW = 16u;
-  const uint set = sg >> 3;
-  const uint ct = sg & 7u;
   const uint r0 = 2u * (lane & 3u);
   const uint c0 = lane >> 2;
   const PmulLane<4u> pl = PmulLane<4u>::make(lane);
@@ -793,103 +843,105 @@ kernel void k3_exlr8_shared_gu_many(device const float* X_rot [[buffer(0)]], dev
   const device uint* gbase = gate_trellis + ulong(h) * half_words;
   const device uint* ubase = up_trellis + ulong(h) * half_words;
 
-  threadgroup float xs[2 * RP * 128];
-  threadgroup float zg[2 * RP * 128];
-  threadgroup float zu[2 * RP * 128];
+  threadgroup union {
+    struct {
+      bfloat xs[RP * 128];
+      bfloat ws[8 * 256];
+    } in;
+    struct {
+      float zg[RP * 128];
+      float zu[RP * 128];
+    } out;
+  } smem;
+  threadgroup bfloat* xs = smem.in.xs;
+  threadgroup bfloat* ws_sg = smem.in.ws + sg * 256u;
+  threadgroup float* zg = smem.out.zg;
+  threadgroup float* zu = smem.out.zu;
 
-  for (uint r_base = 0u; r_base < a.rows; r_base += uint(RP)) {
-    const uint rn = min(uint(RP), a.rows - r_base);
-    float tot_g[2][RP], tot_u[2][RP];
-    for (int r = 0; r < RP; ++r) {
-      tot_g[0][r] = tot_g[1][r] = 0.0f;
-      tot_u[0][r] = tot_u[1][r] = 0.0f;
-    }
+  simdgroup_float8x8 tot_g[MR][2], tot_u[MR][2];
+  for (int m = 0; m < MR; ++m) {
+    tot_g[m][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    tot_g[m][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    tot_u[m][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    tot_u[m][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  }
 
-    for (uint ib0 = 0u; ib0 < B; ib0 += 2u) {
-      for (uint i = tid; i < 2u * rn * 128u; i += 512u) {
-        const uint s_idx = i / (rn * 128u);
-        const uint rem = i - s_idx * (rn * 128u);
-        const uint rr = rem >> 7;
-        const uint ib = ib0 + s_idx;
-        xs[(s_idx * uint(RP) + rr) * 128u + (rem & 127u)] =
-            ib < B ? X_rot[ulong(r_base + rr) * a.H + ib * 128u + (rem & 127u)] : 0.0f;
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      const uint ib = ib0 + set;
-      if (ib < B) {
-        float pg[2][RP], pu[2][RP];
-        for (int r = 0; r < RP; ++r) {
-          pg[0][r] = pg[1][r] = 0.0f;
-          pu[0][r] = pu[1][r] = 0.0f;
-        }
-        for (uint k8 = 0u; k8 < 8u; ++k8) {
-          const ulong t_off = ulong((ib * 8u + k8) * 8u + ct) * NW;
-          float wg[8], wu[8];
-          k3_pmul1x_decode_fast<4u>(gbase + t_off, pl, lane, wg);
-          k3_pmul1x_decode_fast<4u>(ubase + t_off, pl, lane, wu);
-          for (int r = 0; r < RP; ++r) {
-            if (uint(r) >= rn) break;
-            const threadgroup float* xp = xs + (set * uint(RP) + uint(r)) * 128u + 16u * k8 + r0;
-            const float2 lo = *reinterpret_cast<const threadgroup float2*>(xp);
-            const float2 hi = *reinterpret_cast<const threadgroup float2*>(xp + 8);
-            pg[0][r] = fma(wg[3], hi.y, fma(wg[2], hi.x, fma(wg[1], lo.y, fma(wg[0], lo.x, pg[0][r]))));
-            pg[1][r] = fma(wg[7], hi.y, fma(wg[6], hi.x, fma(wg[5], lo.y, fma(wg[4], lo.x, pg[1][r]))));
-            pu[0][r] = fma(wu[3], hi.y, fma(wu[2], hi.x, fma(wu[1], lo.y, fma(wu[0], lo.x, pu[0][r]))));
-            pu[1][r] = fma(wu[7], hi.y, fma(wu[6], hi.x, fma(wu[5], lo.y, fma(wu[4], lo.x, pu[1][r]))));
-          }
-        }
-        const float sg_b = float(gate_su[ib]);
-        const float su_b = float(up_su[ib]);
-        for (int r = 0; r < RP; ++r) {
-          tot_g[0][r] = fma(sg_b, pg[0][r], tot_g[0][r]);
-          tot_g[1][r] = fma(sg_b, pg[1][r], tot_g[1][r]);
-          tot_u[0][r] = fma(su_b, pu[0][r], tot_u[0][r]);
-          tot_u[1][r] = fma(su_b, pu[1][r], tot_u[1][r]);
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    for (int r = 0; r < RP; ++r) {
-      if (uint(r) >= rn) break;
-      for (int c = 0; c < 2; ++c) {
-        float vg = tot_g[c][r];
-        vg += simd_shuffle_xor(vg, ushort(1));
-        vg += simd_shuffle_xor(vg, ushort(2));
-        float vu = tot_u[c][r];
-        vu += simd_shuffle_xor(vu, ushort(1));
-        vu += simd_shuffle_xor(vu, ushort(2));
-        if ((lane & 3u) == 0u) {
-          const uint idx = (set * uint(RP) + uint(r)) * 128u + 16u * ct + c0 + 8u * uint(c);
-          zg[idx] = vg;
-          zu[idx] = vu;
-        }
-      }
+  for (uint ib = 0u; ib < B; ++ib) {
+    for (uint i = tid; i < uint(RP) * 128u; i += 256u) {
+      const uint rr = i >> 7;
+      xs[i] = rr < rn ? bfloat(X_rot[ulong(r_base + rr) * a.H + ib * 128u + (i & 127u)]) : bfloat(0.0f);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint r = sg; r < rn; r += 16u) {
-      float vg[4], vu[4], va[4];
-      for (uint q = 0u; q < 4u; ++q) {
-        const uint c = lane + 32u * q;
-        vg[q] = zg[r * 128u + c] + zg[(uint(RP) + r) * 128u + c];
-        vu[q] = zu[r * 128u + c] + zu[(uint(RP) + r) * 128u + c];
+    const float sg_b = float(gate_su[ib]);
+    const float su_b = float(up_su[ib]);
+    for (uint k8 = 0u; k8 < 8u; ++k8) {
+      const ulong t_off = ulong((ib * 8u + k8) * 8u + sg) * NW;
+      simdgroup_bfloat8x8 ma0[MR], ma1[MR], mb0, mb1;
+      for (int m = 0; m < MR; ++m) {
+        simdgroup_load(ma0[m], xs + uint(m * 8) * 128u + 16u * k8 + 0u, 128u);
+        simdgroup_load(ma1[m], xs + uint(m * 8) * 128u + 16u * k8 + 8u, 128u);
       }
-      k3_fwht128(vg, lane);
-      k3_fwht128(vu, lane);
-      const uint chan_base = h * 128u;
-      for (uint q = 0u; q < 4u; ++q) {
-        const uint c = lane + 32u * q;
-        const float g = vg[q] * float(gate_svh[chan_base + c]) * C_MUL1_OVER_128;
-        const float u = vu[q] * float(up_svh[chan_base + c]) * C_MUL1_OVER_128;
-        va[q] = k3_situ(g, u, a.beta, a.lin) * float(down_suh[chan_base + c]);
+      k3_pmul1x_decode_bf16_tile<4u>(gbase + t_off, pl, r0, c0, sg_b, ws_sg);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      simdgroup_load(mb0, ws_sg + 0u, 16u);
+      simdgroup_load(mb1, ws_sg + 8u, 16u);
+      for (int m = 0; m < MR; ++m) {
+        simdgroup_multiply_accumulate(tot_g[m][0], ma0[m], mb0, tot_g[m][0]);
+        simdgroup_multiply_accumulate(tot_g[m][1], ma0[m], mb1, tot_g[m][1]);
       }
-      k3_fwht128(va, lane);
-      device float* dst = act_rot + ulong(r_base + r) * a.I + h * 128u;
-      for (uint q = 0u; q < 4u; ++q) dst[lane + 32u * q] = va[q];
+      simdgroup_load(mb0, ws_sg + 8u * 16u + 0u, 16u);
+      simdgroup_load(mb1, ws_sg + 8u * 16u + 8u, 16u);
+      for (int m = 0; m < MR; ++m) {
+        simdgroup_multiply_accumulate(tot_g[m][0], ma1[m], mb0, tot_g[m][0]);
+        simdgroup_multiply_accumulate(tot_g[m][1], ma1[m], mb1, tot_g[m][1]);
+      }
+
+      k3_pmul1x_decode_bf16_tile<4u>(ubase + t_off, pl, r0, c0, su_b, ws_sg);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      simdgroup_load(mb0, ws_sg + 0u, 16u);
+      simdgroup_load(mb1, ws_sg + 8u, 16u);
+      for (int m = 0; m < MR; ++m) {
+        simdgroup_multiply_accumulate(tot_u[m][0], ma0[m], mb0, tot_u[m][0]);
+        simdgroup_multiply_accumulate(tot_u[m][1], ma0[m], mb1, tot_u[m][1]);
+      }
+      simdgroup_load(mb0, ws_sg + 8u * 16u + 0u, 16u);
+      simdgroup_load(mb1, ws_sg + 8u * 16u + 8u, 16u);
+      for (int m = 0; m < MR; ++m) {
+        simdgroup_multiply_accumulate(tot_u[m][0], ma1[m], mb0, tot_u[m][0]);
+        simdgroup_multiply_accumulate(tot_u[m][1], ma1[m], mb1, tot_u[m][1]);
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  for (int m = 0; m < MR; ++m) {
+    simdgroup_store(tot_g[m][0], zg + uint(m * 8) * 128u + 16u * sg + 0u, 128u);
+    simdgroup_store(tot_g[m][1], zg + uint(m * 8) * 128u + 16u * sg + 8u, 128u);
+    simdgroup_store(tot_u[m][0], zu + uint(m * 8) * 128u + 16u * sg + 0u, 128u);
+    simdgroup_store(tot_u[m][1], zu + uint(m * 8) * 128u + 16u * sg + 8u, 128u);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint chan_base = h * 128u;
+  for (uint r = sg; r < rn; r += 8u) {
+    float vg[4], vu[4], va[4];
+    for (uint q = 0u; q < 4u; ++q) {
+      const uint c = lane + 32u * q;
+      vg[q] = zg[r * 128u + c];
+      vu[q] = zu[r * 128u + c];
+    }
+    k3_fwht128(vg, lane);
+    k3_fwht128(vu, lane);
+    for (uint q = 0u; q < 4u; ++q) {
+      const uint c = lane + 32u * q;
+      const float g = vg[q] * float(gate_svh[chan_base + c]) * C_MUL1_OVER_128;
+      const float u = vu[q] * float(up_svh[chan_base + c]) * C_MUL1_OVER_128;
+      va[q] = k3_situ(g, u, a.beta, a.lin) * float(down_suh[chan_base + c]);
+    }
+    k3_fwht128(va, lane);
+    device float* dst = act_rot + ulong(r_base + r) * a.I + h * 128u;
+    for (uint q = 0u; q < 4u; ++q) dst[lane + 32u * q] = va[q];
   }
 }
 
@@ -977,86 +1029,90 @@ kernel void k3_exlr8_shared_down_r1_epi(device const float* part [[buffer(0)]], 
   }
 }
 
-// Multi-row (prefill) Shared K=2.0 Down (RP=4, 1024 threads/TG).
+// Multi-row (prefill) Shared K=2.0 Down using Apple M5 simdgroup_bfloat8x8 MMA: 2D grid (H/128, ceil(rows/RP), 1), 256 threads/TG.
 template <typename OutT, int RP>
 kernel void k3_exlr8_shared_down_many(device const float* act_rot [[buffer(0)]], device const uint* down_trellis [[buffer(1)]],
                                       device const half* down_sv [[buffer(2)]], device const char* signs_out [[buffer(3)]],
                                       device OutT* Y [[buffer(4)]], constant Exlr8SharedArgs& a [[buffer(5)]],
-                                      uint ob [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                                      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int MR = RP / 8;
+  const uint ob = tg.x;
+  const uint r_base = tg.y * uint(RP);
+  if (r_base >= a.rows) return;
+  const uint rn = min(uint(RP), a.rows - r_base);
   const uint B = a.H / 128u;
   const uint U = a.I / 128u;
   constexpr uint NW = 16u;
-  const uint set = sg >> 3;
-  const uint ct = sg & 7u;
   const uint r0 = 2u * (lane & 3u);
   const uint c0 = lane >> 2;
   const PmulLane<4u> pl = PmulLane<4u>::make(lane);
 
-  threadgroup float xs[4 * RP * 128];
-  threadgroup float zs[4 * RP * 128];
+  threadgroup union {
+    struct {
+      bfloat xs[RP * 128];
+      bfloat ws[8 * 256];
+    } in;
+    float zs[RP * 128];
+  } smem;
+  threadgroup bfloat* xs = smem.in.xs;
+  threadgroup bfloat* ws_sg = smem.in.ws + sg * 256u;
+  threadgroup float* zs = smem.zs;
 
-  for (uint r_base = 0u; r_base < a.rows; r_base += uint(RP)) {
-    const uint rn = min(uint(RP), a.rows - r_base);
-    float tot[2][RP];
-    for (int r = 0; r < RP; ++r) tot[0][r] = tot[1][r] = 0.0f;
+  simdgroup_float8x8 tot[MR][2];
+  for (int m = 0; m < MR; ++m) {
+    tot[m][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    tot[m][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  }
 
-    for (uint h0 = 0u; h0 < U; h0 += 4u) {
-      for (uint i = tid; i < 4u * rn * 128u; i += 1024u) {
-        const uint s_idx = i / (rn * 128u);
-        const uint rem = i - s_idx * (rn * 128u);
-        const uint rr = rem >> 7;
-        const uint h = h0 + s_idx;
-        xs[(s_idx * uint(RP) + rr) * 128u + (rem & 127u)] =
-            h < U ? act_rot[ulong(r_base + rr) * a.I + h * 128u + (rem & 127u)] : 0.0f;
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      const uint h = h0 + set;
-      if (h < U) {
-        const device uint* blk = down_trellis + (ulong(h) * B + ob) * 64u * NW;
-        for (uint r8 = 0u; r8 < 8u; ++r8) {
-          float w[8];
-          k3_pmul1x_decode_fast<4u>(blk + ulong(r8 * 8u + ct) * NW, pl, lane, w);
-          for (int r = 0; r < RP; ++r) {
-            if (uint(r) >= rn) break;
-            const threadgroup float* xp = xs + (set * uint(RP) + uint(r)) * 128u + 16u * r8 + r0;
-            const float2 lo = *reinterpret_cast<const threadgroup float2*>(xp);
-            const float2 hi = *reinterpret_cast<const threadgroup float2*>(xp + 8);
-            tot[0][r] = fma(w[3], hi.y, fma(w[2], hi.x, fma(w[1], lo.y, fma(w[0], lo.x, tot[0][r]))));
-            tot[1][r] = fma(w[7], hi.y, fma(w[6], hi.x, fma(w[5], lo.y, fma(w[4], lo.x, tot[1][r]))));
-          }
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    for (int r = 0; r < RP; ++r) {
-      if (uint(r) >= rn) break;
-      for (int c = 0; c < 2; ++c) {
-        float v = tot[c][r];
-        v += simd_shuffle_xor(v, ushort(1));
-        v += simd_shuffle_xor(v, ushort(2));
-        if ((lane & 3u) == 0u) zs[(set * uint(RP) + uint(r)) * 128u + 16u * ct + c0 + 8u * uint(c)] = v;
-      }
+  for (uint h = 0u; h < U; ++h) {
+    for (uint i = tid; i < uint(RP) * 128u; i += 256u) {
+      const uint rr = i >> 7;
+      xs[i] = rr < rn ? bfloat(act_rot[ulong(r_base + rr) * a.I + h * 128u + (i & 127u)]) : bfloat(0.0f);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const float sv = float(down_sv[ob]) * C_MUL1_OVER_128;
-    for (uint r = sg; r < rn; r += 32u) {
-      float v[4];
-      for (uint q = 0u; q < 4u; ++q) {
-        const uint c = lane + 32u * q;
-        v[q] = (zs[(0u * uint(RP) + r) * 128u + c] + zs[(1u * uint(RP) + r) * 128u + c]) +
-               (zs[(2u * uint(RP) + r) * 128u + c] + zs[(3u * uint(RP) + r) * 128u + c]);
+    const device uint* blk = down_trellis + (ulong(h) * B + ob) * 64u * NW;
+    for (uint r8 = 0u; r8 < 8u; ++r8) {
+      k3_pmul1x_decode_bf16_tile<4u>(blk + ulong(r8 * 8u + sg) * NW, pl, r0, c0, 1.0f, ws_sg);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      simdgroup_bfloat8x8 ma0, ma1, mb0, mb1;
+      simdgroup_load(mb0, ws_sg + 0u, 16u);
+      simdgroup_load(mb1, ws_sg + 8u, 16u);
+      for (int m = 0; m < MR; ++m) {
+        simdgroup_load(ma0, xs + uint(m * 8) * 128u + 16u * r8 + 0u, 128u);
+        simdgroup_multiply_accumulate(tot[m][0], ma0, mb0, tot[m][0]);
+        simdgroup_multiply_accumulate(tot[m][1], ma0, mb1, tot[m][1]);
       }
-      k3_fwht128(v, lane);
-      for (uint q = 0u; q < 4u; ++q) {
-        const uint col = ob * 128u + lane + 32u * q;
-        Y[ulong(r_base + r) * a.y_stride + col] = OutT(v[q] * sv * float(signs_out[col]));
+      simdgroup_load(mb0, ws_sg + 8u * 16u + 0u, 16u);
+      simdgroup_load(mb1, ws_sg + 8u * 16u + 8u, 16u);
+      for (int m = 0; m < MR; ++m) {
+        simdgroup_load(ma1, xs + uint(m * 8) * 128u + 16u * r8 + 8u, 128u);
+        simdgroup_multiply_accumulate(tot[m][0], ma1, mb0, tot[m][0]);
+        simdgroup_multiply_accumulate(tot[m][1], ma1, mb1, tot[m][1]);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  for (int m = 0; m < MR; ++m) {
+    simdgroup_store(tot[m][0], zs + uint(m * 8) * 128u + 16u * sg + 0u, 128u);
+    simdgroup_store(tot[m][1], zs + uint(m * 8) * 128u + 16u * sg + 8u, 128u);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const float sv = float(down_sv[ob]) * C_MUL1_OVER_128;
+  for (uint r = sg; r < rn; r += 8u) {
+    float v[4];
+    for (uint q = 0u; q < 4u; ++q) {
+      const uint c = lane + 32u * q;
+      v[q] = zs[r * 128u + c];
+    }
+    k3_fwht128(v, lane);
+    for (uint q = 0u; q < 4u; ++q) {
+      const uint col = ob * 128u + lane + 32u * q;
+      Y[ulong(r_base + r) * a.y_stride + col] = OutT(v[q] * sv * float(signs_out[col]));
+    }
   }
 }
 
@@ -1899,30 +1955,30 @@ template [[host_name("k3_exlr8_shared_down_bf16_v_epi")]] kernel void k3_exlr8_s
 template [[host_name("k3_exlr8_shared_down_f32_v_epi")]] kernel void k3_exlr8_shared_down_v_epi<float>(
     device const float*, device const half*, device const char*, device const float*, device float*,
     constant Exlr8SharedArgs&, uint2, uint);
-template [[host_name("k3_exlr8_routed_gu_r4")]] kernel void k3_exlr8_routed_gu_many<4>(
+template [[host_name("k3_exlr8_routed_gu_r4")]] kernel void k3_exlr8_routed_gu_many<16>(
     device const float*, device const uint*, device const uint*, device const half*, device const half*,
     device const half*, device const half*, device const half*, device const uint*, device const uint*,
     device const uint*, device float*, constant Exlr8RoutedArgs&, uint2, uint, uint, uint);
-template [[host_name("k3_exlr8_routed_down_r4")]] kernel void k3_exlr8_routed_down_many<4>(
+template [[host_name("k3_exlr8_routed_down_r4")]] kernel void k3_exlr8_routed_down_many<16>(
     device const float*, device const uint*, device const uint*, device const uint*, device float*,
     constant Exlr8RoutedArgs&, uint2, uint, uint, uint);
 
-template [[host_name("k3_exlr8_shared_gu_r4")]] kernel void k3_exlr8_shared_gu_many<4>(
+template [[host_name("k3_exlr8_shared_gu_r4")]] kernel void k3_exlr8_shared_gu_many<16>(
     device const float*, device const uint*, device const uint*, device const half*, device const half*,
     device const half*, device const half*, device const half*, device float*, constant Exlr8SharedArgs&,
-    uint, uint, uint, uint);
+    uint2, uint, uint, uint);
 template [[host_name("k3_exlr8_shared_down_bf16_r1_epi")]] kernel void k3_exlr8_shared_down_r1_epi<bfloat>(
     device const float*, device const half*, device const char*, device const float*, device bfloat*,
     constant Exlr8SharedArgs&, uint, uint);
 template [[host_name("k3_exlr8_shared_down_f32_r1_epi")]] kernel void k3_exlr8_shared_down_r1_epi<float>(
     device const float*, device const half*, device const char*, device const float*, device float*,
     constant Exlr8SharedArgs&, uint, uint);
-template [[host_name("k3_exlr8_shared_down_bf16_r4")]] kernel void k3_exlr8_shared_down_many<bfloat, 4>(
+template [[host_name("k3_exlr8_shared_down_bf16_r4")]] kernel void k3_exlr8_shared_down_many<bfloat, 16>(
     device const float*, device const uint*, device const half*, device const char*, device bfloat*,
-    constant Exlr8SharedArgs&, uint, uint, uint, uint);
-template [[host_name("k3_exlr8_shared_down_f32_r4")]] kernel void k3_exlr8_shared_down_many<float, 4>(
+    constant Exlr8SharedArgs&, uint2, uint, uint, uint);
+template [[host_name("k3_exlr8_shared_down_f32_r4")]] kernel void k3_exlr8_shared_down_many<float, 16>(
     device const float*, device const uint*, device const half*, device const char*, device float*,
-    constant Exlr8SharedArgs&, uint, uint, uint, uint);
+    constant Exlr8SharedArgs&, uint2, uint, uint, uint);
 
 template [[host_name("k3_exlr8_routed_combine_bf16")]] kernel void k3_exlr8_routed_combine<bfloat>(
     device const float*, device const uint*, device const uint*, device const float*, device const half*,

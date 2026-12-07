@@ -11,15 +11,44 @@ const pr = tf.pair_rows;
 const cache_fit = @import("cache_fit.zig");
 const A = std.mem.Allocator;
 
-const gpu_rows: u32 = 128;
+const gpu_rows: u32 = 512;
 const window: u32 = family.backend.window;
+const GiB: u64 = 1 << 30;
 
 const CmdKind = enum(u32) {
     reset = 1,
     run = 2,
     advance = 3,
     run_one = 4,
+    snap_save = 5,
+    snap_restore = 6,
+    snap_drop = 7,
 };
+
+const Exlr8Snap = struct {
+    id: u32,
+    owner: *anyopaque,
+    position: family.state.Stream,
+    data: []u8,
+    tokens: []const u32,
+    logits: []const u16,
+    dspark: ?family.dspark.Dspark.Snap = null,
+
+    fn deinit(s: *Exlr8Snap, a: A) void {
+        a.free(s.data);
+        if (s.tokens.len > 0) a.free(s.tokens);
+        if (s.logits.len > 0) a.free(s.logits);
+        if (s.dspark) |*ds| ds.deinit(a);
+        a.destroy(s);
+    }
+
+    fn charge(s: *const Exlr8Snap) u64 {
+        const ds_bytes: u64 = if (s.dspark) |ds| ds.data.len else 0;
+        return @sizeOf(Exlr8Snap) + s.data.len + s.tokens.len * 4 + s.logits.len * 2 + ds_bytes;
+    }
+};
+
+const SnapPart = struct { buffer: mtl.Buffer, offset: usize, len: usize };
 
 fn envU32(name: [*:0]const u8) ?u32 {
     const raw = platform.c.getenv(name) orelse return null;
@@ -93,6 +122,8 @@ const Exlr8Metal = struct {
     next: u64 = 0,
     healthy: std.atomic.Value(bool) = .init(true),
     last_gpu_ms: f64 = 0,
+    snaps: std.AutoHashMapUnmanaged(u32, *Exlr8Snap) = .empty,
+    next_snap_id: u32 = 1,
 
     fn init(gpa: A, io: std.Io, dir: []const u8, speed_up: ?[]const u8, drafter_dir: ?[]const u8, streams: u32, capacity: u32) !*Exlr8Metal {
         const m = try gpa.create(Exlr8Metal);
@@ -234,6 +265,9 @@ const Exlr8Metal = struct {
     }
 
     fn deinit(m: *Exlr8Metal) void {
+        var sit = m.snaps.valueIterator();
+        while (sit.next()) |sp| sp.*.deinit(m.a);
+        m.snaps.deinit(m.a);
         m.queue.removeResidencySet(m.resident);
         m.resident.deinit();
         if (m.pair) |p| p.deinit();
@@ -300,6 +334,139 @@ const Exlr8Metal = struct {
         }
     }
 
+    fn snapBound(m: *const Exlr8Metal, at: u32) u64 {
+        const c = &m.model.c;
+        const sz: u64 = @as(u64, m.state.heads) * c.kda_dim;
+        const recurrent = sz * c.kda_dim * 4 + @as(u64, c.conv - 1) * 3 * sz * 2 + @as(u64, window) * sz * (3 * 4 + 3 * 2);
+        const idx_dim: u64 = if (m.state.limits.dsa_sparse) (if (c.dsa) |d| d.dim else 128) else 0;
+        const mla = @as(u64, at) * (c.kv_lora + c.rope + idx_dim) * 2;
+        const ds_bytes: u64 = if (m.dspark) |d| d.snapBytes(at) else 0;
+        return @sizeOf(Exlr8Snap) + @as(u64, at) * 4 + @as(u64, c.vocab) * 2 + recurrent * c.countKind(.kda) + mla * c.countKind(.mla) + ds_bytes;
+    }
+
+    fn snapParts(m: *const Exlr8Metal, slot: u32, position: family.state.Stream) ![]SnapPart {
+        if (position.pos > m.state.limits.max_ctx or position.kept > m.state.limits.log_rows) return error.KimiSnapshotPosition;
+        var out: std.ArrayList(SnapPart) = .empty;
+        errdefer out.deinit(m.a);
+        const c = &m.model.c;
+        const sz: usize = @as(usize, m.state.heads) * c.kda_dim;
+        const idx_dim: usize = if (c.dsa) |d| d.dim else 128;
+        for (m.state.kda, m.state.mla, m.state.mla_idx) |maybe, mla, mla_idx| {
+            if (maybe) |k| {
+                const sizes = .{
+                    .{ "S", sz * c.kda_dim * 4, sz * c.kda_dim * 4 },
+                    .{ "conv", (c.conv - 1) * 3 * sz * 2, (c.conv - 1) * 3 * sz * 2 },
+                    .{ "log_a", m.state.limits.log_rows * sz * 4, position.kept * sz * 4 },
+                    .{ "log_k", m.state.limits.log_rows * sz * 4, position.kept * sz * 4 },
+                    .{ "log_u", m.state.limits.log_rows * sz * 4, position.kept * sz * 4 },
+                    .{ "log_x", m.state.limits.log_rows * 3 * sz * 2, position.kept * 3 * sz * 2 },
+                };
+                inline for (sizes) |entry| try out.append(m.a, .{ .buffer = @field(k, entry[0]), .offset = @as(usize, slot) * entry[1], .len = entry[2] });
+            } else if (mla) |buffer| {
+                const row = (c.kv_lora + c.rope) * 2;
+                try out.append(m.a, .{ .buffer = buffer, .offset = @as(usize, slot) * m.state.limits.max_ctx * row, .len = @as(usize, position.pos) * row });
+                if (mla_idx) |ibuf| {
+                    const irow = idx_dim * 2;
+                    try out.append(m.a, .{ .buffer = ibuf, .offset = @as(usize, slot) * m.state.limits.max_ctx * irow, .len = @as(usize, position.pos) * irow });
+                }
+            }
+        }
+        return out.toOwnedSlice(m.a);
+    }
+
+    fn saveLocalSnap(m: *Exlr8Metal, slot: u32, snap_id: u32, tokens: []const u32, save_rank0: bool) !*Exlr8Snap {
+        const position = m.state.streams[slot];
+        if (!m.healthy.load(.acquire)) return error.KimiEngineFailed;
+        if (save_rank0 and tokens.len != position.pos) return error.KimiSnapshotPosition;
+        const list = try m.snapParts(slot, position);
+        defer m.a.free(list);
+        var size: usize = 0;
+        for (list) |p| size += p.len;
+        const s = try m.a.create(Exlr8Snap);
+        errdefer m.a.destroy(s);
+        const data = try m.a.alloc(u8, size);
+        errdefer m.a.free(data);
+        const ids = if (save_rank0) try m.a.dupe(u32, tokens) else &.{};
+        errdefer if (save_rank0) m.a.free(ids);
+        const lg = if (save_rank0) try m.a.dupe(u16, m.logits(slot)) else &.{};
+        errdefer if (save_rank0) m.a.free(lg);
+        var ds_opt: ?family.dspark.Dspark.Snap = null;
+        if (save_rank0) if (m.dspark) |d| {
+            ds_opt = try d.saveSnap(m.a, slot);
+        };
+        errdefer if (ds_opt) |*ds| ds.deinit(m.a);
+        var at: usize = 0;
+        for (list) |p| {
+            if (p.len > 0) @memcpy(data[at..][0..p.len], p.buffer.slice(u8, p.offset + p.len)[p.offset..]);
+            at += p.len;
+        }
+        s.* = .{ .id = snap_id, .owner = m, .position = position, .data = data, .tokens = ids, .logits = lg, .dspark = ds_opt };
+        const prev = try m.snaps.fetchPut(m.a, snap_id, s);
+        if (prev) |kv| kv.value.deinit(m.a);
+        return s;
+    }
+
+    fn restoreLocalSnap(m: *Exlr8Metal, slot: u32, s: *const Exlr8Snap, restore_rank0: bool) !void {
+        if (!m.healthy.load(.acquire)) return error.KimiEngineFailed;
+        if (s.position.pos > m.state.limits.max_ctx) return error.KimiSnapshotCapacity;
+        const list = try m.snapParts(slot, s.position);
+        defer m.a.free(list);
+        var size: usize = 0;
+        for (list) |p| size += p.len;
+        if (size != s.data.len) return error.KimiSnapshotShape;
+        var offset: usize = 0;
+        for (list) |p| {
+            if (p.len > 0) @memcpy(p.buffer.slice(u8, p.offset + p.len)[p.offset..], s.data[offset..][0..p.len]);
+            offset += p.len;
+        }
+        if (restore_rank0) {
+            @memcpy(m.logits(slot), s.logits);
+            if (m.dspark) |d| {
+                if (s.dspark) |*ds| d.restoreSnap(slot, ds) else d.reset(slot);
+            }
+        }
+        m.state.streams[slot] = s.position;
+    }
+
+    fn saveSnap(m: *Exlr8Metal, slot: u32, tokens: []const u32) !*Exlr8Snap {
+        try m.flushPendingAbsorb();
+        const position = m.state.streams[slot];
+        if (!m.healthy.load(.acquire) or tokens.len != position.pos) return error.KimiSnapshotPosition;
+        const snap_id = m.next_snap_id;
+        m.next_snap_id +%= 1;
+        if (m.next_snap_id == 0) m.next_snap_id = 1;
+        if (m.pair) |p| if (p.rank == 0) {
+            m.words.clearRetainingCapacity();
+            try m.words.appendSlice(m.a, &.{ slot, snap_id, position.pos, position.kept });
+            try p.send(@intFromEnum(CmdKind.snap_save), m.words.items);
+        };
+        return try m.saveLocalSnap(slot, snap_id, tokens, true);
+    }
+
+    fn restoreSnap(m: *Exlr8Metal, slot: u32, s: *const Exlr8Snap, prompt: []const u32, at: u32) !void {
+        if (!m.healthy.load(.acquire)) return error.KimiEngineFailed;
+        if (at > m.state.limits.max_ctx or s.position.pos > m.state.limits.max_ctx) return error.KimiSnapshotCapacity;
+        if (s.owner != @as(*anyopaque, @ptrCast(m)) or at != s.position.pos or at > prompt.len or
+            !std.mem.eql(u32, prompt[0..at], s.tokens) or s.logits.len != m.model.c.vocab) return error.KimiSnapshotPrefix;
+        if (m.pair) |p| if (p.rank == 0) {
+            m.words.clearRetainingCapacity();
+            try m.words.appendSlice(m.a, &.{ slot, s.id });
+            try p.send(@intFromEnum(CmdKind.snap_restore), m.words.items);
+        };
+        try m.restoreLocalSnap(slot, s, true);
+    }
+
+    fn dropSnap(m: *Exlr8Metal, s: *Exlr8Snap) void {
+        const snap_id = s.id;
+        _ = m.snaps.remove(snap_id);
+        if (m.pair) |p| if (p.rank == 0 and m.healthy.load(.acquire) and !p.failed()) {
+            m.words.clearRetainingCapacity();
+            m.words.append(m.a, snap_id) catch {};
+            if (m.words.items.len == 1) p.send(@intFromEnum(CmdKind.snap_drop), m.words.items) catch {};
+        };
+        s.deinit(m.a);
+    }
+
     fn runLocal(m: *Exlr8Metal, segments: []const family.round.Segment, ids: []const u32) !void {
         if (!m.healthy.load(.acquire)) return error.KimiEngineFailed;
         for (ids) |id| if (id >= m.model.c.vocab) return error.KimiTokenOutOfRange;
@@ -307,12 +474,17 @@ const Exlr8Metal = struct {
         try m.scratch.load(&m.state, segments, ids);
         const ph: ?family.exlr8_model.PairHooks = if (m.pair) |p| makePairHooks(p) else null;
         const tap_opt: ?family.exlr8_model.TapOut = if (m.dspark) |d| d.tapOut() else null;
-        const chunk_layers: u32 = 96;
+        // Keep decode/verify (rows <= 16) in 1 command buffer for max tok/s; split prefill into 12-layer command buffers well under Apple's ~8s GPU watchdog.
+        const chunk_layers: u32 = if (ids.len <= 16) 96 else blk: {
+            const n = envU32("KIMI_CHUNK_LAYERS") orelse 12;
+            break :blk if (n == 0) 12 else n;
+        };
         const gpu_s = m.model.runForwardWithTaps(m.queue, &m.k, &m.exk, &m.scratch, &m.exsc, &m.state, ph, chunk_layers, tap_opt) catch |err| {
             m.healthy.store(false, .release);
             return err;
         };
         if (m.pair) |p| if (p.failed()) {
+            std.log.err("kimi-exlr8 rank {d}: pair failed after rows={d} (broken={any}, gaveUp={d})", .{ p.rank, ids.len, p.broken.load(.acquire), p.gaveUp() });
             m.healthy.store(false, .release);
             return error.PairLinkFailed;
         };
@@ -353,6 +525,26 @@ const Exlr8Metal = struct {
                     if (w.len != 2) return error.CommandOutOfStep;
                     try m.runLocal(&.{.{ .slot = w[0], .rows = 1, .commit = true }}, &.{w[1]});
                     m.state.advance(w[0], 1, true, 1);
+                },
+                .snap_save => {
+                    if (w.len != 4) return error.CommandOutOfStep;
+                    const slot = w[0];
+                    const snap_id = w[1];
+                    const pos = w[2];
+                    const kept = w[3];
+                    if (m.state.streams[slot].pos != pos or m.state.streams[slot].kept != kept) return error.KimiSnapshotPosition;
+                    _ = try m.saveLocalSnap(slot, snap_id, &.{}, false);
+                },
+                .snap_restore => {
+                    if (w.len != 2) return error.CommandOutOfStep;
+                    const slot = w[0];
+                    const snap_id = w[1];
+                    const snap = m.snaps.get(snap_id) orelse return error.KimiSnapshotPrefix;
+                    try m.restoreLocalSnap(slot, snap, false);
+                },
+                .snap_drop => {
+                    if (w.len != 1) return error.CommandOutOfStep;
+                    if (m.snaps.fetchRemove(w[0])) |kv| kv.value.deinit(m.a);
                 },
             }
         }
@@ -431,8 +623,13 @@ const Exlr8Metal = struct {
             try m.sendReset(@intCast(i));
             if (m.dspark) |d| d.reset(@intCast(i));
             slot.* = .{ .stream = s };
-            s.cached = 0;
-            s.fill_at.store(0, .release);
+            errdefer slot.* = .{};
+            if (s.reuse.saved) |ptr| {
+                const snap: *const Exlr8Snap = @ptrCast(@alignCast(ptr));
+                try m.restoreSnap(@intCast(i), snap, s.prompt(), @intCast(s.reuse.at));
+            }
+            s.cached = m.state.streams[i].pos;
+            s.fill_at.store(m.state.streams[i].pos, .release);
             return @intCast(i);
         };
         return error.KimiNoStreamSlot;
@@ -458,6 +655,10 @@ const Exlr8Metal = struct {
             end = @min(end, cut);
             break;
         };
+        for (s.reuse.marks) |cut| if (cut > pos) {
+            end = @min(end, cut);
+            break;
+        };
         const rows: u32 = @intCast(end - pos);
         try m.sendRun(&.{.{ .slot = slot, .rows = rows, .commit = true }}, s.prompt()[pos..end]);
         if (m.dspark) |d| try d.absorb(m.queue, &m.k, &m.exk, slot, pos, 0, rows);
@@ -465,6 +666,8 @@ const Exlr8Metal = struct {
         m.storeLast(slot, rows - 1);
         try m.sendAdvance(slot, pos, rows, true, rows);
         s.fill_at.store(@intCast(end), .release);
+        if (std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(end)) != null)
+            if (s.reuse.hook) |hook| hook.at(hook.ptr, s, @intCast(end));
         return end == s.prompt_len;
     }
 
@@ -710,6 +913,7 @@ fn greedy(values: []const f32) u32 {
 const Host = struct {
     a: A,
     metal: *Exlr8Metal,
+    cache: ?api.prompt_cache.Store = null,
     config: lanes.Config,
     clock: lanes.backend.WallClock,
     core: lanes.Engine,
@@ -720,6 +924,7 @@ const Host = struct {
     fn close(ptr: *anyopaque) void {
         const h: *Host = @ptrCast(@alignCast(ptr));
         if (h.started) h.host.stop();
+        if (h.cache) |*store| store.deinit();
         if (h.follower) |th| {
             if (h.metal.pair) |p| p.stopFollowing();
             th.join();
@@ -739,6 +944,41 @@ const Host = struct {
     fn readMemory(_: ?*anyopaque, reset_peak: bool) ?api.Memory {
         return cache_fit.hostMemory(0, reset_peak);
     }
+
+    fn snapBytes(ptr: *anyopaque, at: u32) u64 {
+        const h: *Host = @ptrCast(@alignCast(ptr));
+        return h.metal.snapBound(at);
+    }
+
+    fn snapSave(ptr: *anyopaque, owner: ?*anyopaque, at: u32) !api.prompt_cache.Saved {
+        const h: *Host = @ptrCast(@alignCast(ptr));
+        const stream: *lanes.Stream = @ptrCast(@alignCast(owner orelse return error.KimiSnapshotOwner));
+        const m = h.metal;
+        const slot = try m.find(stream);
+        if (m.state.streams[slot].pos != at or at > stream.prompt_len) return error.KimiSnapshotPosition;
+        const saved = try m.saveSnap(slot, stream.prompt()[0..at]);
+        return @as(api.prompt_cache.Saved, @ptrCast(saved));
+    }
+
+    fn snapRestore(ptr: *anyopaque, owner: ?*anyopaque, saved: api.prompt_cache.Saved) !void {
+        const h: *Host = @ptrCast(@alignCast(ptr));
+        const stream: *lanes.Stream = @ptrCast(@alignCast(owner orelse return error.KimiSnapshotOwner));
+        const snap: *const Exlr8Snap = @ptrCast(@alignCast(saved));
+        const m = h.metal;
+        const slot = m.find(stream) catch try m.acquire(stream);
+        try m.restoreSnap(slot, snap, stream.prompt(), @intCast(stream.reuse.at));
+    }
+
+    fn snapDrop(ptr: *anyopaque, saved: api.prompt_cache.Saved) void {
+        const h: *Host = @ptrCast(@alignCast(ptr));
+        const snap: *Exlr8Snap = @ptrCast(@alignCast(saved));
+        h.metal.dropSnap(snap);
+    }
+
+    fn snapCharge(_: *anyopaque, saved: api.prompt_cache.Saved) u64 {
+        const snap: *const Exlr8Snap = @ptrCast(@alignCast(saved));
+        return snap.charge();
+    }
 };
 
 fn followThread(h: *Host) void {
@@ -755,6 +995,8 @@ fn words(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.FollowsPeer => "this Mac is rank 1 of the Kimi K3.1 EXLR8 pair: send requests to rank 0",
         error.K31ContextLimit => family.config.dsa_config.limit_message,
         error.KimiContextLimit => "Kimi: prompt plus reply exceeds configured --context",
+        error.KimiSnapshotCapacity => "Kimi: cached prompt state exceeds configured --context",
+        error.KimiSnapshotPrefix => "Kimi: cached prompt state does not match this prompt or engine",
         else => null,
     };
 }
@@ -765,10 +1007,11 @@ pub fn open(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !?api.O
         return null;
     }
     const capacity: i64 = o.context orelse 16384;
-    if (capacity < 1 or capacity > 131072) {
-        problem.* = "Kimi EXLR8: --context must be 1 through 131072";
+    if (capacity < 1 or capacity > 1048576) {
+        problem.* = "Kimi EXLR8: --context must be 1 through 1048576";
         return null;
     }
+    const cache_bytes: u64 = if (o.prompt_cache_gib) |g| @intFromFloat(@max(0.0, g) * @as(f64, GiB)) else 8 * GiB;
 
     const drafter_dir = if (o.drafts) o.drafter else null;
     const metal = Exlr8Metal.init(gpa, io, o.dir, o.speed_up, drafter_dir, o.lanes, @intCast(capacity)) catch |err| {
@@ -783,8 +1026,10 @@ pub fn open(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !?api.O
 
     var facts = metal.facts();
     facts.copy_drafts = o.drafts;
+    const use_cache = metal.rank() == 0 and cache_bytes > 0;
     h.a = gpa;
     h.metal = metal;
+    h.cache = null;
     h.config = try lanes.Config.init(gpa, facts, verify_window, verify_window - 1);
     errdefer h.config.deinit(gpa);
     h.clock = .{ .io = io };
@@ -799,8 +1044,8 @@ pub fn open(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !?api.O
         .structures = false,
         .thinking_budget = false,
         .reasoning = true,
-        .prompt_cache = false,
-        .warm_turns = false,
+        .prompt_cache = use_cache,
+        .warm_turns = use_cache,
         .plain_only = !o.drafts,
         .draft_sources = .{ .drafter = if (metal.dspark != null) .{ .kind = "DSpark", .name = o.drafter_name orelse drafter_dir.? } else null },
     });
@@ -809,6 +1054,18 @@ pub fn open(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !?api.O
     h.host.explain = .{ .text = words };
     h.host.memory = .{ .ctx = h, .read = Host.readMemory };
     h.host.health = .{ .ctx = h, .read = Host.healthy };
+    if (use_cache) {
+        h.cache = api.prompt_cache.Store.init(
+            gpa,
+            .{ .ptr = h, .vtable = &.{ .bytes = Host.snapBytes, .save = Host.snapSave, .restore = Host.snapRestore, .drop = Host.snapDrop, .charged = Host.snapCharge } },
+            .{ .chunk = gpu_rows, .min_prompt = 0, .warm = .on, .repeat_min = 1 },
+            cache_bytes,
+        );
+        if (o.keep) |n| h.cache.?.most = @intCast(n);
+        h.host.cache = &h.cache.?;
+        h.host.info_.prompt_cache_capacity = .{ .budget_bytes = cache_bytes, .minimum_state_bytes = Host.snapBytes(h, 1) };
+    }
+    errdefer if (h.cache) |*store| store.deinit();
     h.follower = null;
     h.started = false;
 

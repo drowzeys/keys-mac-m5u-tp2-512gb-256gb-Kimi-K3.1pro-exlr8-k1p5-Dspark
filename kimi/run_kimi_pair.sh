@@ -12,16 +12,22 @@ BIN_DIR="${BIN_DIR:-$HOME/.local/opt/kimi-exlr8}"
 RANK0_JSON="${RANK0_JSON:-$BIN_DIR/rank0-kimi.json}"
 RANK1_JSON="${RANK1_JSON:-$BIN_DIR/rank1-kimi.json}"
 PORT="${PORT:-8050}"
-CTX="${CTX:-16384}"
+CTX="${CTX:-131072}"
 PARALLEL="${PARALLEL:-1}"
-MIN_GB_A="${MIN_GB_A:-45}"
-MIN_GB_B="${MIN_GB_B:-42}"
+PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-12}"
+MIN_GB_A="${MIN_GB_A:-40}"
+MIN_GB_B="${MIN_GB_B:-25}"
 EXTRA_ENV="${EXTRA_ENV:-}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"
 
 DRAFTER_FLAG=""
 if [[ -n "$DRAFTER" && "$DRAFTER" != "none" ]]; then
   DRAFTER_FLAG="--drafter $DRAFTER"
+fi
+
+PROMPT_CACHE_FLAG=""
+if [[ -n "$PROMPT_CACHE_GIB" && "$PROMPT_CACHE_GIB" != "0" ]]; then
+  PROMPT_CACHE_FLAG="--prompt-cache-gib $PROMPT_CACHE_GIB"
 fi
 
 run_a() {
@@ -48,14 +54,14 @@ sleep 1
 
 echo "Starting Rank 1 on $MAC_B (256 GB, memguard --min-gb $MIN_GB_B)..."
 nohup ssh -n -o BatchMode=yes -o ServerAliveInterval=15 "$MAC_B" \
-  "script -q /dev/null bash -c 'env $EXTRA_ENV $BIN_DIR/tensorfold-native serve $MODEL --speed-up $RANK1_JSON --host 127.0.0.1 --port $((PORT + 1)) --context $CTX --parallel $PARALLEL $EXTRA_ARGS --no-update-check & Q=\$!; python3 $BIN_DIR/memguard.py --pid \$Q --min-gb $MIN_GB_B >$BIN_DIR/guard1.log 2>&1 & G=\$!; wait \$Q; RC=\$?; kill \$G 2>/dev/null; exit \$RC' < /dev/null" \
+  "script -q /dev/null bash -c 'env $EXTRA_ENV $BIN_DIR/tensorfold-native serve $MODEL --speed-up $RANK1_JSON --host 127.0.0.1 --port $((PORT + 1)) --context $CTX --parallel $PARALLEL $PROMPT_CACHE_FLAG $EXTRA_ARGS --no-update-check & Q=\$!; python3 $BIN_DIR/memguard.py --pid \$Q --min-gb $MIN_GB_B >$BIN_DIR/guard1.log 2>&1 & G=\$!; wait \$Q; RC=\$?; kill \$G 2>/dev/null; exit \$RC' < /dev/null" \
   > /tmp/kimi_r1.log 2>&1 < /dev/null &
 P1=$!
 
 sleep 1
 
-echo "Starting Rank 0 (512 GB, memguard --min-gb $MIN_GB_A, DSpark=${DRAFTER:-none}) on :$PORT..."
-CMD_A="script -q /dev/null bash -c 'env $EXTRA_ENV $BIN_DIR/tensorfold-native serve $MODEL --speed-up $RANK0_JSON --host 0.0.0.0 --port $PORT --context $CTX --parallel $PARALLEL --name kimi-k3.1-pro $DRAFTER_FLAG $EXTRA_ARGS --no-update-check & Q=\$!; python3 $BIN_DIR/memguard.py --pid \$Q --min-gb $MIN_GB_A >$BIN_DIR/guard0.log 2>&1 & G=\$!; wait \$Q; RC=\$?; kill \$G 2>/dev/null; exit \$RC' < /dev/null"
+echo "Starting Rank 0 (512 GB, memguard --min-gb $MIN_GB_A, DSpark=${DRAFTER:-none}, cache=${PROMPT_CACHE_GIB}GiB) on :$PORT..."
+CMD_A="script -q /dev/null bash -c 'env $EXTRA_ENV $BIN_DIR/tensorfold-native serve $MODEL --speed-up $RANK0_JSON --host 0.0.0.0 --port $PORT --context $CTX --parallel $PARALLEL --name kimi-k3.1-pro $DRAFTER_FLAG $PROMPT_CACHE_FLAG $EXTRA_ARGS --no-update-check & Q=\$!; python3 $BIN_DIR/memguard.py --pid \$Q --min-gb $MIN_GB_A >$BIN_DIR/guard0.log 2>&1 & G=\$!; wait \$Q; RC=\$?; kill \$G 2>/dev/null; exit \$RC' < /dev/null"
 if [[ -n "$MAC_A" ]]; then
   nohup ssh -n -o BatchMode=yes -o ServerAliveInterval=15 "$MAC_A" "$CMD_A" > /tmp/kimi_r0.log 2>&1 < /dev/null &
 else

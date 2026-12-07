@@ -12,14 +12,16 @@
 #   --drafter-dir PATH     DSpark drafter directory on Mac A (default: ~/models/Kimi-K3.1-Pro-DSpark, or "none")
 #   --bin-dir PATH         Install directory on both Macs (default: ~/.local/opt/kimi-exlr8)
 #   --port PORT            OpenAI API port on Mac A (default: 8050)
-#   --context TOKENS       Context window (default: 16384; DSA sparse activates > 2048)
+#   --context TOKENS       Context window (default: 131072; DSA sparse activates > 2048; max 1048576)
+#   --prompt-cache-gib GIB Prefix-cache snapshot budget in GiB (default: 12; 0 to disable)
+#   --update               Force re-download of prebuilt release binaries
 #   --build                Build tensorfold-native from source (Zig 0.17+ & Xcode) instead of downloading release binary
 #   --download             Download checkpoints from Hugging Face (kindlingai/Kimi-K3.1-Pro-exlr8-k1p5 + Inferact/Kimi-K3.1-Pro-DSpark)
 #   --run MODE             serve | bench | stop (default: serve)
 set -euo pipefail
 
 REPO_SLUG="drowzeys/keys-mac-m5u-tp2-512gb-256gb-Kimi-K3.1pro-exlr8-k1p5-Dspark"
-RELEASE_TAG="v1.1"
+RELEASE_TAG="v1.2"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
@@ -28,8 +30,10 @@ MODEL_DIR="${MODEL_DIR:-$HOME/models/Kimi-K3.1-Pro-exlr8-k1p5}"
 DRAFTER_DIR="${DRAFTER_DIR:-$HOME/models/Kimi-K3.1-Pro-DSpark}"
 BIN_DIR="${BIN_DIR:-$HOME/.local/opt/kimi-exlr8}"
 PORT="${PORT:-8050}"
-CTX="${CTX:-16384}"
+CTX="${CTX:-131072}"
+PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-12}"
 DO_BUILD=0
+DO_UPDATE=0
 DO_DOWNLOAD=0
 RUN_MODE="serve"
 
@@ -41,10 +45,12 @@ while [[ $# -gt 0 ]]; do
     --bin-dir) BIN_DIR="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
     --context) CTX="$2"; shift 2 ;;
+    --prompt-cache-gib) PROMPT_CACHE_GIB="$2"; shift 2 ;;
+    --update) DO_UPDATE=1; shift ;;
     --build) DO_BUILD=1; shift ;;
     --download) DO_DOWNLOAD=1; shift ;;
     --run) RUN_MODE="$2"; shift 2 ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
     *) echo "Unknown flag: $1"; exit 1 ;;
   esac
 done
@@ -71,14 +77,14 @@ if [[ "$DO_BUILD" -eq 1 ]]; then
   cp "$ROOT_DIR/zig-out/native/bin/tensorfold-native" "$BIN_DIR/tensorfold-native"
   cp "$ROOT_DIR/zig-out/bin/tf-k3-pair-test" "$BIN_DIR/tf-k3-pair-test"
   cp "$ROOT_DIR/zig-out/bin/tf-k3-exlr8-check" "$BIN_DIR/tf-k3-exlr8-check"
-elif [[ ! -x "$BIN_DIR/tensorfold-native" ]]; then
+elif [[ ! -x "$BIN_DIR/tensorfold-native" || "$DO_UPDATE" -eq 1 ]]; then
   echo "[1/4] Downloading prebuilt macOS ARM64 binaries ($RELEASE_TAG)..."
   TARBALL="/tmp/kimi-exlr8-macos-arm64-${RELEASE_TAG}.tar.gz"
   curl -fL "https://github.com/$REPO_SLUG/releases/download/$RELEASE_TAG/kimi-exlr8-macos-arm64-${RELEASE_TAG}.tar.gz" -o "$TARBALL"
   tar -xzf "$TARBALL" -C "$BIN_DIR"
   rm -f "$TARBALL"
 else
-  echo "[1/4] Using existing $BIN_DIR/tensorfold-native"
+  echo "[1/4] Using existing $BIN_DIR/tensorfold-native (pass --update to refresh to $RELEASE_TAG)"
 fi
 
 cp "$SCRIPT_DIR/memguard.py" "$BIN_DIR/memguard.py"
@@ -111,8 +117,8 @@ if ! ssh -o BatchMode=yes "$PEER" "test -f '$BIN_DIR/rank1-kimi.json'"; then
 fi
 
 # 4. Launch server (and optionally benchmark)
-echo "[4/4] Starting TP=2 server ($MODEL_DIR + DSpark=$DRAFTER_DIR)..."
-MAC_B="$PEER" MODEL="$MODEL_DIR" DRAFTER="$DRAFTER_DIR" BIN_DIR="$BIN_DIR" PORT="$PORT" CTX="$CTX" \
+echo "[4/4] Starting TP=2 server ($MODEL_DIR + DSpark=$DRAFTER_DIR, ctx=$CTX, cache=${PROMPT_CACHE_GIB}GiB)..."
+MAC_B="$PEER" MODEL="$MODEL_DIR" DRAFTER="$DRAFTER_DIR" BIN_DIR="$BIN_DIR" PORT="$PORT" CTX="$CTX" PROMPT_CACHE_GIB="$PROMPT_CACHE_GIB" \
   bash "$SCRIPT_DIR/run_kimi_pair.sh"
 
 if [[ "$RUN_MODE" == "bench" ]]; then

@@ -539,7 +539,7 @@ pub const Exlr8Kernels = struct {
         e.setPipeline(k.shared_gu_r4);
         bind(e, .{ x_rot, gate_t, up_t, gate_su, gate_svh, up_su, up_svh, down_suh, act_rot });
         e.setValue(a, 9);
-        e.dispatchGroups(mtl.Size.of(a.I / 128, 1, 1), mtl.Size.of(512, 1, 1));
+        e.dispatchGroups(mtl.Size.of(a.I / 128, (a.rows + 15) / 16, 1), mtl.Size.of(256, 1, 1));
     }
 
     pub fn sharedDownPart(k: *const Exlr8Kernels, e: mtl.ComputeEncoder, act_rot: Ref, down_t: Ref, part: Ref, a: Exlr8SharedArgs) void {
@@ -577,7 +577,7 @@ pub const Exlr8Kernels = struct {
         e.setPipeline(if (f32_out) k.shared_down_f32_r4 else k.shared_down_bf16_r4);
         bind(e, .{ act_rot, down_t, down_sv, signs_out, y });
         e.setValue(a, 5);
-        e.dispatchGroups(mtl.Size.of(a.H / 128, 1, 1), mtl.Size.of(1024, 1, 1));
+        e.dispatchGroups(mtl.Size.of(a.H / 128, (a.rows + 15) / 16, 1), mtl.Size.of(256, 1, 1));
     }
 
     pub fn q8Quantize(k: *const Exlr8Kernels, e: mtl.ComputeEncoder, src: Ref, wq: Ref, ws: Ref, a: Q8QuantArgs) void {

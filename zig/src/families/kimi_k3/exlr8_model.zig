@@ -964,7 +964,7 @@ pub const Model = struct {
                     const dst = p.part();
                     matRows(k, exk, enc, xin_head, h.lm_head, dst, sc.ref("part"), false, H, v_local, head_rows, H, v_local);
                     if (conc) enc.barrier();
-                    const tkt = p.relay(&enc, @as(usize, head_rows) * v_local * 2, head_rows <= 16);
+                    const tkt = p.relay(&enc, @as(usize, head_rows) * v_local * 2, sc.rows <= 16);
                     exk.pairGatherBf16(
                         enc,
                         .{ .buf = p.wbuf, .off = tkt.sync_off },
@@ -1412,9 +1412,9 @@ pub const Model = struct {
                     }
                     e.barrier();
                 } else {
-                    // Serial path for multi-row prefill / draft verify (rows > 1)
+                    // Serial path for multi-row prefill / draft verify (rows > 8)
                     matRows(k, exk, e.*, xin, mo.router, sc.ref("rlogits"), sc.ref("part"), true, H, c.experts, sc.rows, H, c.experts);
-                    k.routeTopk(e.*, sc.ref("rlogits"), .{ .buf = mo.bias }, sc.ref("tids"), sc.ref("tw"), sc.rows, .{ .experts = c.experts, .topk = c.topk });
+                    exk.routeTopkFast(e.*, sc.ref("rlogits"), .{ .buf = mo.bias }, sc.ref("tids"), sc.ref("tw"), sc.rows, .{ .experts = c.experts, .topk = c.topk });
                     k.plan(e.*, sc.ref("tids"), sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), sc.ref("where"), .{
                         .pairs = pairs,
                         .experts = c.experts,

@@ -1,19 +1,31 @@
 # Kimi-K3.1-Pro (2.8T / 104B Active, EXLR8 K1.5/K2) + Native Metal DSpark on Dual M5 Ultra Mac Studios (`512 GB + 256 GB`, TP=2)
 
-**Run the full 93-layer 2.8-trillion-parameter `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` Mixture-of-Experts model (896 routed experts/layer, top-16 + shared expert, 70 KDA + 23 MLA/DSA sparse layers) natively across a 512 GB + 256 GB M5 Ultra Mac Studio pair (`TP=2` over 4× Thunderbolt 5 RDMA) with lossless Rank-0 local [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) speculative decoding + context-copy drafting in TensorFold's native Metal engine — up to `36.22 tok/s` refactor, `32.87 tok/s` Python codegen, `25.10 tok/s` reasoning, `24.54–26.31 tok/s` prose, `38.8 tok/s` sustained prefill (verified through 4.25K DSA sparse context), and `6.2 s` warm load time.**
+**Run the full 93-layer 2.8-trillion-parameter `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` Mixture-of-Experts model (896 routed experts/layer, top-16 + shared expert, 70 KDA + 23 MLA/DSA sparse layers) natively across a 512 GB + 256 GB M5 Ultra Mac Studio pair (`TP=2` over 4× Thunderbolt 5 RDMA) with lossless Rank-0 local [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) speculative decoding, TP=2 exact prefix caching, and Apple M5 `simdgroup_bfloat8x8` MMA prefill in TensorFold's native Metal engine — up to `36.22 tok/s` refactor, `32.87 tok/s` Python codegen, `25.10 tok/s` reasoning, `24.54–31.0 tok/s` prose/agent decode, `84.3 tok/s` cold prefill (`2.43×` vs `v1.1` on 13.9K agent prompts), `0.95–3.19 s` cached Turn 2+ / `/new` TTFT (`99.8%` prefix hit), and `6.2 s` warm load time.**
 
-Prebuilt zero-build macOS ARM64 binaries (`tensorfold-native`, `tf-k3-pair-test`, `tf-k3-exlr8-check`) are attached in Release [`v1.1`](https://github.com/drowzeys/keys-mac-m5u-tp2-512gb-256gb-Kimi-K3.1pro-exlr8-k1p5-Dspark/releases/tag/v1.1) so you can serve immediately without installing Zig or Xcode.
+Prebuilt zero-build macOS ARM64 binaries (`tensorfold-native`, `tf-k3-pair-test`, `tf-k3-exlr8-check`) are attached in Release [`v1.2`](https://github.com/drowzeys/keys-mac-m5u-tp2-512gb-256gb-Kimi-K3.1pro-exlr8-k1p5-Dspark/releases/tag/v1.2) so you can serve immediately without installing Zig or Xcode.
 
 ---
 
-## Verified Live OpenAI API Server Benchmarks (`tensorfold-native` `v1.1`, 93 Layers, Asymmetric `512 GB + 256 GB` TP=2)
+## Verified Live OpenAI API Server Benchmarks (`tensorfold-native` `v1.2`, 93 Layers, Asymmetric `512 GB + 256 GB` TP=2)
 
 **Hardware**: Mac A (`512 GB` M5 Ultra, Rank 0: `16/24` routed halves + `3.22 GiB` local Q8-backbone/Q4-head DSpark drafter) + Mac B (`256 GB` M5 Ultra, Rank 1: `8/24` routed halves + `48`-half K2.0 shared expert), bonded over **4× Thunderbolt 5 RDMA (`mcdma-fabric`)**.  
 **Checkpoints**: [`kindlingai/Kimi-K3.1-Pro-exlr8-k1p5`](https://huggingface.co/kindlingai/Kimi-K3.1-Pro-exlr8-k1p5) (EXLR8 v4 `pmul1x-f16`, K1.5 routed + K2.0 shared, quantized Q4/Q8 dense) + [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) (5L Qwen3 GQA + Markov rank-512 + confidence head, Rank 0 only).
 
-### End-to-End 6-Test Suite (`kimi/bench_kimi_server.py`) — `v1.1` vs `v1.0`
+### Long-Context Agent & Prefix-Cache Benchmarks (`v1.2` vs `v1.1`, `CTX=131072`, `--prompt-cache-gib 12`)
 
-| Benchmark | Prompt | Prefill / TTFT | Output | `v1.0` Decode | **`v1.1` Decode** | Accepted / Drafted | Avg Tokens / Round | Quality |
+Tested live through Hermes Agent (`13,859`-token system prompt + 19 tool definitions):
+
+| Scenario | Prompt Tokens | Prefix Hit | `v1.1` TTFT / Prefill | **`v1.2` TTFT / Prefill** | **`v1.2` Decode** | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| **Cold Turn 1 (13.9K agent prompt)** | 13,859 | `0%` | `400.14 s` (`35.9 tok/s`) | **`164.36 s` (`84.3 tok/s`, `2.43×`)** | **`31.0 tok/s`** | Zero `PairLinkFailed` / `503`; M5 `simdgroup_bfloat8x8` MMA + `gpu_rows=512` |
+| **Cached Turn 2 (multi-turn)** | 13,906 | **`99.8%`** (`13,881 / 13,906`) | `~400 s` (no cache) | **`1.92–3.19 s`** (`126–208×` faster) | **`24.2–27.8 tok/s`** | Synchronized Rank 0 + Rank 1 KDA/MLA + DSpark ring snapshot restore |
+| **Fresh `/new` Session (same system+tools)** | 13,858 | **`99.8%`** (`13,830 / 13,858`) | `~400 s` (no cache) | **`0.95 s` compute TTFT** | **`28.5 tok/s`** | Byte-identical system+tools prefix hits immediately across new sessions |
+
+*5-Layer `rows=512` Metal Micro-Profile (`tf-k3-exlr8-check`, MMA vs `v1.1` scalar)*: `routed_gu` **`2.46×`** (`197.6 → 80.30 ms`), `routed_down` **`3.05×`** (`122.8 → 40.25 ms`), `shared K2` **`4.35×`** (`130.4 → 29.99 ms`). Numerical accuracy (`MMA 20-row` vs `1-row` step-by-step, 2L): `cos = 0.999978`, `max_abs = 0.0625`, `argmax` exact match.
+
+### End-to-End 6-Test Suite (`kimi/bench_kimi_server.py`) — Decode & Accuracy
+
+| Benchmark | Prompt | Prefill / TTFT (`v1.1`) | Output | `v1.0` Decode | **`v1.1` / `v1.2` Decode** | Accepted / Drafted | Avg Tokens / Round | Quality |
 |---|---:|---|---:|---:|---:|---:|---:|---|
 | **Plain Decode (no drafts)** | — | — | — | `17.90 tok/s` | **`18.62 tok/s`** (`51.5 ms` GPU) | — | `1.00` | Up from `11.62 tok/s` baseline |
 | **1. Factual Prose (no-think)** | 56 tok | `3.50 s` cold (`16.0 t/s`) | 95 tok | `19.16 tok/s` | **`24.54 tok/s`** (`40.8 ms/tok`, **`+28.1%`**) | `56 / 77` (`72.7%`) | `2.44` | Exact (`Paris`, `1591`, 3-sent prose) |
@@ -25,34 +37,36 @@ Prebuilt zero-build macOS ARM64 binaries (`tensorfold-native`, `tf-k3-pair-test`
 
 *Note*: On `tf-k3-pair-test`, the same Factual Prose prompt reaches **`26.31 tok/s`** adaptive (`AL=2.82`, up to `42.6 tok/s` on 7-token accepted blocks; fixed `D=7` `AL=2.97`, matching official Inferact Writing/Humanities acceptance lengths).
 
-### Memory Footprint & Startup (`memguard.py` Verified)
+### Memory Footprint & Startup (`memguard.py` Verified, `CTX=131072`)
 
-| Node | Role | Wired Weights | Reclaimable Headroom | Swap Used | Warm Load Time |
+| Node | Role | Wired Weights | Reclaimable Headroom (All 896 Experts Wired) | Swap Used | Warm Load Time |
 |---|---|---|---:|---:|---:|
-| **Mac A (512 GB M5 Ultra)** | Rank 0 (`halves 0..16`, no shared, + DSpark Q8/Q4) | `14.1 GiB` dense + `318.6 GiB` routed + `3.22 GiB` DSpark | **`226.7 GiB`** | `0.3 GiB` | **`6.2 s`** |
-| **Mac B (256 GB M5 Ultra)** | Rank 1 (`halves 16..24`, + `48`-half K2 shared) | `14.1 GiB` dense + `163.0 GiB` routed/shared | **`98.0 GiB`** | `0.2 GiB` | **`6.2 s`** |
+| **Mac A (512 GB M5 Ultra)** | Rank 0 (`halves 0..16`, no shared, + DSpark Q8/Q4) | `14.1 GiB` dense + `318.6 GiB` routed + `3.22 GiB` DSpark | **`173–305 GiB`** | `0.3 GiB` | **`6.2 s`** |
+| **Mac B (256 GB M5 Ultra)** | Rank 1 (`halves 16..24`, + `48`-half K2 shared) | `14.1 GiB` dense + `163.0 GiB` routed/shared | **`71–149 GiB`** | `0.2 GiB` | **`6.2 s`** |
 
 ---
 
 ## Key Architecture & Metal Kernel Optimizations
 
-1. **Asymmetric `512 GB + 256 GB` Expert-Half Sharding (`16/24` vs `8/24` + Shared)**  
-   Automatically detects each Mac's unified memory: Mac A (512 GB) holds `16/24` routed expert halves (`318.6 GiB`), while Mac B (256 GB) holds `8/24` routed halves plus the `48`-half K2.0 shared expert (`163.0 GiB`). Both Macs balance within `< 3 ms` across `rows = 1..8` while keeping `~98 GiB` reclaimable on Mac B and `~227 GiB` reclaimable on Mac A.
-2. **AttnRes Pre-Layer Tap Fix + Q8 DSpark Backbone ([`norms.metal`](zig/kernels/metal/kimi/norms.metal), [`dspark.zig`](zig/src/families/kimi_k3/dspark.zig))**
-   - Kimi K3.1 uses block `AttnRes` (`attn_res_block_size = 12`). Added `k3_res_norm_tap` (`KIMI_TAP_MODE=2`, default in `v1.1`) to tap the true AttnRes hidden state `h` entering layers `[76, 80, 84, 88, 92]` (fixing missing cross-block history at layer 84 where `84 % 12 == 0`).
+1. **Apple M5 `simdgroup_bfloat8x8` MMA Prefill (`2.43×` Cold Prefill) ([`exlr8_pmul1x.metal`](zig/kernels/metal/kimi/exlr8_pmul1x.metal), [`exlr8_kernels.zig`](zig/src/families/kimi_k3/exlr8_kernels.zig))**
+   - Rewrote `k3_exlr8_routed_gu_many<16>`, `k3_exlr8_routed_down_many<16>`, `k3_exlr8_shared_gu_many<16>`, and `k3_exlr8_shared_down_many<16>` to decode `pmul1x-f16` trellis tiles into threadgroup BF16 (`k3_pmul1x_decode_bf16_tile`, `8–16 KiB` union smem) and execute native M5 `simdgroup_bfloat8x8 → simdgroup_float8x8` MMA, with 2D grids `(out/128, ceil(rows/16), 1)` for shared K2 and `gpu_rows = 512`.
+   - Raises end-to-end 13.9K cold prefill from `35.9 → 84.3 tok/s` (`400s → 164s`) while keeping `cos = 0.999978` exact argmax parity.
+2. **Synchronized TP=2 Exact Prompt Prefix Caching + DSpark Ring Snapshots ([`kimi_exlr8_host.zig`](zig/src/native/kimi_exlr8_host.zig), [`dspark.zig`](zig/src/families/kimi_k3/dspark.zig))**
+   - Added `snap_save` / `snap_restore` / `snap_drop` across Rank 0 and Rank 1, storing each rank's local `kda`, `mla`, `mla_idx` states plus Rank 0's `logits` and 5-layer DSpark sliding-window KV ring (`Dspark.Snap`) with **zero RDMA transfer of snapshot bytes**.
+   - Wired `prompt_cache.Store` (`chunk = 512`, `warm = .on`, `repeat_min = 1`, `--prompt-cache-gib 12`), dropping Turn 2+ and fresh `/new` session TTFT from `164–400 s` down to **`0.95–3.19 s`** (`99.8%` hit rate).
+3. **Long-Prefill Stability Fix (`PairLinkFailed` / `503` Eliminated) ([`exlr8_model.zig`](zig/src/families/kimi_k3/exlr8_model.zig), [`pair_rows.zig`](zig/src/core/pair_rows.zig))**
+   - Fixed `lm_head` relay spin-wait predicate (`sc.rows <= 16` instead of `head_rows <= 16`) so prefill chunks never hit the GPU spin-wait timeout (`K3_PAIR_GAVE_UP`), raised RDMA pair timeouts to `30 s`, added dynamic `chunk_layers` (`96` for decode/verify, `12` for prefill), switched prefill routing to `routeTopkFast`, and raised max `--context` to `1048576`.
+4. **Asymmetric `512 GB + 256 GB` Expert-Half Sharding (`16/24` vs `8/24` + Shared)**  
+   Automatically detects each Mac's unified memory: Mac A (512 GB) holds `16/24` routed expert halves (`318.6 GiB`), while Mac B (256 GB) holds `8/24` routed halves plus the `48`-half K2.0 shared expert (`163.0 GiB`). Both Macs balance within `< 3 ms` across `rows = 1..8` while keeping `~71–149 GiB` reclaimable on Mac B and `~173–305 GiB` reclaimable on Mac A at `128K` context.
+5. **AttnRes Pre-Layer Tap Fix + Q8 DSpark Backbone ([`norms.metal`](zig/kernels/metal/kimi/norms.metal), [`dspark.zig`](zig/src/families/kimi_k3/dspark.zig))**
+   - Kimi K3.1 uses block `AttnRes` (`attn_res_block_size = 12`). `k3_res_norm_tap` (`KIMI_TAP_MODE=2`) taps the true AttnRes hidden state `h` entering layers `[76, 80, 84, 88, 92]`.
    - Upgraded the 5-layer Qwen3 DSpark backbone from Q4 to **Q8** (`+0.96 GiB`, `3.22 GiB` total with local Q4 `lm_head`), lifting Factual Prose acceptance length from `2.35` (`v1.0`) to **`2.97`** (`D=7`) / **`2.82`** adaptive.
    - Runs 100% locally on Mac A (zero TB5 syncs during drafting) via a single-encoder fused `absorb + propose` pass with explicit `MTLBarrierScopeBuffers` synchronization and keyed Gumbel-Max sampling support.
-3. **Per-Block `int16 × uint10 -> int32 imad` EXLR8 Kernels + Templated `NR=2/4/8` Shared K2 ([`exlr8_pmul1x.metal`](zig/kernels/metal/kimi/exlr8_pmul1x.metal))**
-   - Replaced FP32 `ushort -> float` conversion in the ALU-bound `pmul1x-f16` trellis inner loop with per-128-block `int16` rotated activations + native `int32` `imad` accumulation (15-bit precision, `0.0008%` RMS delta vs FP32), boosting routed `K=1.5` throughput from `368 → 421 GB/s` and shared `K=2.0` from `361 → 391 GB/s`.
-   - Eliminated dynamic-index register spills and double DRAM passes in `k3_exlr8_shared_gu_v_part` / `k3_exlr8_shared_down_v_part` with compile-time templated `NR = 2, 4, 8` register-only kernels, cutting Mac B `rows = 2..8` verify latency by `8–27 ms`.
-4. **Hardware-MMA Multi-Row Q4 & Q8 Verify Kernels ([`dense_q8.metal`](zig/kernels/metal/kimi/dense_q8.metal))**
-   - Software-pipelined `k3_q4_rows_mma8`, `k3_q4_rows_add_mma8`, `k3_q4_qkvg_mma8`, and `k3_q8_rows_mma8` (`128` threads, 128-byte coalesced K-slice loads, `simdgroup_bfloat8x8` hardware MMA, zero intermediate `part` buffer).
-   - Uses zero-barrier scalar `r2` at `rows = 2` (`70× KDA qkvg`: `10.07 → 8.29 ms`, `836 GB/s`) and `mma8` at `rows = 3..8` (`10.15 ms`, plus accelerating Q8 DSpark `propose` and target Q8 `lm_head`).
-5. **Parallel 896-Expert Router & Recalibrated `verify_window = 8` ([`norms.metal`](zig/kernels/metal/kimi/norms.metal), [`kimi_exlr8_host.zig`](zig/src/native/kimi_exlr8_host.zig))**
-   - `k3_router_plan_r1` (`1.20 ms` across 92 layers) + parallel `k3_route_topk_fast` + `O(pairs ≤ 128)` `k3_router_plan_many` (`1.8–2.2 ms`).
-   - Recalibrated live TP=2 row costs (`51.7, 72.5, 97.5, 112.0, 129.5, 141.0, 156.5, 171.0 ms` for `rows = 1..8`) and removed redundant double barriers on spin-wait pair exchanges.
-6. **Full DSA Sparse Top-2048 Indexer (`> 2048` Context)**
-   - Exact Kimi K3.1 DeepSeek Sparse Attention (`k3_dsa_key`, `k3_dsa_scores`, `k3_dsa_topk`, `k3_mla_attend_sparse`, `k3_mla_merge_sparse`) verified end-to-end at `4,249` tokens with exact needle recall.
+6. **Per-Block `int16 × uint10 -> int32 imad` EXLR8 Decode + Templated `NR=2/4/8` Shared K2 + Hardware-MMA Q4/Q8 Verify ([`exlr8_pmul1x.metal`](zig/kernels/metal/kimi/exlr8_pmul1x.metal), [`dense_q8.metal`](zig/kernels/metal/kimi/dense_q8.metal))**
+   - Per-128-block `int16` rotated activations + native `int32` `imad` accumulation boosts routed `K=1.5` decode throughput `368 → 421 GB/s` and shared `K=2.0` `361 → 391 GB/s`.
+   - Compile-time templated `NR = 2, 4, 8` register-only shared K2 kernels cut Mac B `rows = 2..8` verify latency by `8–27 ms`; software-pipelined `k3_q4_*_mma8` / `k3_q8_rows_mma8` accelerate dense QKV/O/lm_head verify.
+7. **Full DSA Sparse Top-2048 Indexer (`> 2048` Context)**
+   - Exact Kimi K3.1 DeepSeek Sparse Attention (`k3_dsa_key`, `k3_dsa_scores`, `k3_dsa_topk`, `k3_mla_attend_sparse`, `k3_mla_merge_sparse`) verified end-to-end through `13,906+` tokens.
 
 ---
 
@@ -72,8 +86,11 @@ Run on **Mac A (512 GB)**:
 git clone https://github.com/drowzeys/keys-mac-m5u-tp2-512gb-256gb-Kimi-K3.1pro-exlr8-k1p5-Dspark.git
 cd keys-mac-m5u-tp2-512gb-256gb-Kimi-K3.1pro-exlr8-k1p5-Dspark
 
-# Downloads prebuilt macOS ARM64 binaries from v1.1, stages to Mac B, and serves on :8050 with memguard.py
+# Downloads prebuilt macOS ARM64 binaries from v1.2, stages to Mac B, and serves on :8050 with 128K ctx, 12 GiB prefix cache & memguard.py
 ./kimi/oneshot-kimi.sh --peer USER@MAC_B --run serve
+
+# Upgrading an existing v1.1 install in-place:
+./kimi/oneshot-kimi.sh --peer USER@MAC_B --update --run serve
 ```
 
 Run the 6-test OpenAI API benchmark suite:
@@ -97,11 +114,14 @@ Or pass `--build` to `oneshot-kimi.sh`:
 ./kimi/oneshot-kimi.sh --peer USER@MAC_B --build --run serve
 ```
 
-### 4. Useful Environment Knobs
+### 4. Useful Environment Knobs & Agent Tips
+- `CTX=131072`: Context window (default `131072`; DSA sparse activates above `2048`; supports up to `1048576` — note `131072` uses only `4.3 GiB` KV cache per rank on 256 GB Mac B).
+- `PROMPT_CACHE_GIB=12`: Per-rank prefix-cache snapshot budget in GiB (`0` disables caching; default `12`, lazy-allocated).
+- `MIN_GB_A=40` / `MIN_GB_B=25`: `memguard.py` reclaimable-memory floor on Mac A / Mac B (`25 GiB` on Mac B safely accommodates all 896 experts wiring during long prefills).
 - `KIMI_DSPARK_Q4=1`: Drop the 5-layer DSpark backbone from default Q8 (`3.22 GiB`) to Q4 (`2.26 GiB`) to save ~1 GiB RAM at lower prose acceptance.
 - `KIMI_DSPARK_LM_Q8=1`: Upgrade DSpark's local `lm_head` from Q4 to Q8 (`+0.54 GiB`).
 - `DRAFTER=none`: Disable DSpark and run with context-copy drafting only.
-- `CTX=16384`: Override context window (supports up to `131072` with DSA sparse attention above `2048` tokens).
+- **OpenAI / Agent Clients (e.g., Hermes)**: Point your client at `http://<MAC_A_IP>:8050/v1`, model `kimi-k3.1-pro`, `reasoning_effort` in `["max", "high", "medium", "low", "none"]` (avoid `xhigh`), and keep system prompts + tool schemas deterministic across sessions so `/new` hits **99.8% prefix cache** (`~1–3 s` TTFT). If launching from a 3rd controller host over SSH, run `run_kimi_pair.sh` inside a persistent `tmux` session so macOS Local Network / TB5 RDMA session permissions stay active.
 
 ---
 

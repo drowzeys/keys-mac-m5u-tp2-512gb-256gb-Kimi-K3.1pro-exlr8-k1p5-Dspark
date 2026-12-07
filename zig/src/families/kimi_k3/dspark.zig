@@ -762,6 +762,63 @@ pub const Dspark = struct {
         if (slot < d.slots.len) d.slots[slot].reset();
     }
 
+    pub const Snap = struct {
+        ctx_end: u32,
+        ctx_valid: u32,
+        rows: u32,
+        data: []u8,
+
+        pub fn deinit(s: *Snap, a: std.mem.Allocator) void {
+            a.free(s.data);
+            s.data = &.{};
+        }
+    };
+
+    pub fn snapBytes(d: *const Dspark, at: u32) u64 {
+        const rows: u64 = @min(@as(u64, at), d.c.sliding_window);
+        return @as(u64, d.c.num_layers) * 2 * rows * d.c.kvDim() * 2;
+    }
+
+    pub fn saveSnap(d: *const Dspark, a: std.mem.Allocator, slot: u32) !Snap {
+        const ring = &d.slots[slot];
+        const rows: u32 = if (ring.ctx_end <= d.c.sliding_window) ring.ctx_end else d.c.sliding_window;
+        const per_buf: usize = @as(usize, rows) * d.c.kvDim() * 2;
+        const total: usize = @as(usize, d.c.num_layers) * 2 * per_buf;
+        const data = try a.alloc(u8, total);
+        var off: usize = 0;
+        if (per_buf > 0) {
+            for (0..d.c.num_layers) |i| {
+                const kb = ring.k_ring[i].?;
+                const vb = ring.v_ring[i].?;
+                @memcpy(data[off..][0..per_buf], kb.slice(u8, per_buf));
+                off += per_buf;
+                @memcpy(data[off..][0..per_buf], vb.slice(u8, per_buf));
+                off += per_buf;
+            }
+        }
+        return .{ .ctx_end = ring.ctx_end, .ctx_valid = ring.ctx_valid, .rows = rows, .data = data };
+    }
+
+    pub fn restoreSnap(d: *Dspark, slot: u32, snap: *const Snap) void {
+        if (slot >= d.slots.len) return;
+        const ring = &d.slots[slot];
+        ring.ctx_end = snap.ctx_end;
+        ring.ctx_valid = snap.ctx_valid;
+        ring.held_len = 0;
+        const per_buf: usize = @as(usize, snap.rows) * d.c.kvDim() * 2;
+        if (per_buf > 0 and snap.data.len == @as(usize, d.c.num_layers) * 2 * per_buf) {
+            var off: usize = 0;
+            for (0..d.c.num_layers) |i| {
+                const kb = ring.k_ring[i].?;
+                const vb = ring.v_ring[i].?;
+                @memcpy(kb.slice(u8, per_buf), snap.data[off..][0..per_buf]);
+                off += per_buf;
+                @memcpy(vb.slice(u8, per_buf), snap.data[off..][0..per_buf]);
+                off += per_buf;
+            }
+        }
+    }
+
     pub fn heldSlice(d: *const Dspark, slot: u32) []const u32 {
         return d.slots[slot].held[0..d.slots[slot].held_len];
     }

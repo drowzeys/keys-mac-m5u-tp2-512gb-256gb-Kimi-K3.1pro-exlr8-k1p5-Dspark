@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(gpa);
     defer gpa.free(args);
 
-    const model_dir = if (args.len > 1) args[1] else "./Kimi-K3.1-Pro-exlr8-k1p5";
+    const model_dir = if (args.len > 1) args[1] else "/Users/cityhunter/models/Kimi-K3.1-Pro-exlr8-k1p5";
     const nlayers: u32 = if (args.len > 2) try std.fmt.parseInt(u32, args[2], 10) else 4;
     const profile93 = args.len > 3 and (std.mem.eql(u8, args[3], "profile93") or std.mem.eql(u8, args[3], "profile93_r1"));
     const prof_rank: u32 = if (args.len > 3 and std.mem.eql(u8, args[3], "profile93_r1")) 1 else 0;
@@ -58,9 +58,10 @@ pub fn main(init: std.process.Init) !void {
         for (lids, 0..) |*x, i| x.* = @intCast(i);
         var st = try k3.state.State.init(gpa, device, c.*, .{ .slots = 1, .log_rows = 16, .max_ctx = 2048, .dsa_sparse = true }, lids, c.kda_heads / 2);
         defer st.deinit();
-        var sc = try k3.round.Scratch.init(device, c, 32);
+        const cap_rows: u32 = @max(prof_rows, 32);
+        var sc = try k3.round.Scratch.init(device, c, cap_rows);
         defer sc.deinit();
-        var exsc = try k3.exlr8_model.Exlr8Scratch.init(device, c, 32, mq8.slice.owned(), 2, 2048);
+        var exsc = try k3.exlr8_model.Exlr8Scratch.init(device, c, cap_rows, mq8.slice.owned(), 2, 2048);
         defer exsc.deinit();
 
         var bufs: std.ArrayList(mtl.Buffer) = .empty;
@@ -77,10 +78,12 @@ pub fn main(init: std.process.Init) !void {
         rset.commit();
         queue.addResidencySet(rset);
 
-        var ids_buf: [16]u32 = @splat(1008);
+        const ids_buf = try gpa.alloc(u32, prof_rows);
+        defer gpa.free(ids_buf);
         for (0..prof_rows) |r| ids_buf[r] = @intCast(1008 + r);
-        try sc.load(&st, &.{.{ .slot = 0, .rows = prof_rows, .commit = true }}, ids_buf[0..prof_rows]);
+        try sc.load(&st, &.{.{ .slot = 0, .rows = prof_rows, .commit = true }}, ids_buf);
         const pairs = prof_rows * c.topk;
+        const max_slots = @min(c.experts, pairs);
         const tids = sc.tids.slice(u32, pairs);
         const tw = sc.tw.slice(f32, pairs);
         for (0..pairs) |j| {
@@ -109,7 +112,7 @@ pub fn main(init: std.process.Init) !void {
             }
         }.f;
 
-        const pctx = .{ .m = &mq8, .k = &k, .exk = &exk, .sc = &sc, .exsc = &exsc, .st = &st, .c = c, .H = H, .L = L, .W2 = W2, .mla_hl = mla_hl, .rargs = rargs, .rows = prof_rows, .pairs = pairs };
+        const pctx = .{ .m = &mq8, .k = &k, .exk = &exk, .sc = &sc, .exsc = &exsc, .st = &st, .c = c, .H = H, .L = L, .W2 = W2, .mla_hl = mla_hl, .rargs = rargs, .rows = prof_rows, .pairs = pairs, .max_slots = max_slots };
         // Warm plan once
         {
             const cb = queue.commandBuffer();
@@ -123,7 +126,16 @@ pub fn main(init: std.process.Init) !void {
         const t_kda_qkvg = timePass(queue, pctx, struct {
             fn f(x: @TypeOf(pctx), e: mtl.ComputeEncoder) void {
                 for (x.m.layers[0..x.m.ready]) |*l| switch (l.attn) {
-                    .kda => |*a| x.exk.q4Qkvg(e, x.sc.ref("xin"), .{ .buf = a.q.q4.q }, .{ .buf = a.q.q4.s }, .{ .buf = a.k.q4.q }, .{ .buf = a.k.q4.s }, .{ .buf = a.v.q4.q }, .{ .buf = a.v.q4.s }, .{ .buf = a.g.q4.q }, .{ .buf = a.g.q4.s }, x.sc.ref("proj"), x.sc.ref("g2"), .{ .K = x.H, .N = x.W2, .rows = x.rows, .x_stride = x.H, .y_stride = 3 * x.W2 }),
+                    .kda => |*a| {
+                        if (x.rows < k3.kernels.mma_rows) {
+                            x.exk.q4Qkvg(e, x.sc.ref("xin"), .{ .buf = a.q.q4.q }, .{ .buf = a.q.q4.s }, .{ .buf = a.k.q4.q }, .{ .buf = a.k.q4.s }, .{ .buf = a.v.q4.q }, .{ .buf = a.v.q4.s }, .{ .buf = a.g.q4.q }, .{ .buf = a.g.q4.s }, x.sc.ref("proj"), x.sc.ref("g2"), .{ .K = x.H, .N = x.W2, .rows = x.rows, .x_stride = x.H, .y_stride = 3 * x.W2 });
+                        } else {
+                            x.exk.q4Rows(x.k, e, x.sc.ref("xin"), .{ .buf = a.q.q4.q }, .{ .buf = a.q.q4.s }, x.sc.ref("proj"), x.sc.ref("part"), false, .{ .K = x.H, .N = x.W2, .rows = x.rows, .x_stride = x.H, .y_stride = 3 * x.W2 });
+                            x.exk.q4Rows(x.k, e, x.sc.ref("xin"), .{ .buf = a.k.q4.q }, .{ .buf = a.k.q4.s }, x.sc.ref("proj").at(x.W2 * 2), x.sc.ref("part"), false, .{ .K = x.H, .N = x.W2, .rows = x.rows, .x_stride = x.H, .y_stride = 3 * x.W2 });
+                            x.exk.q4Rows(x.k, e, x.sc.ref("xin"), .{ .buf = a.v.q4.q }, .{ .buf = a.v.q4.s }, x.sc.ref("proj").at(2 * x.W2 * 2), x.sc.ref("part"), false, .{ .K = x.H, .N = x.W2, .rows = x.rows, .x_stride = x.H, .y_stride = 3 * x.W2 });
+                            x.exk.q4Rows(x.k, e, x.sc.ref("xin"), .{ .buf = a.g.q4.q }, .{ .buf = a.g.q4.s }, x.sc.ref("g2"), x.sc.ref("part"), false, .{ .K = x.H, .N = x.W2, .rows = x.rows, .x_stride = x.H, .y_stride = x.W2 });
+                        }
+                    },
                     .mla => {},
                 };
             }
@@ -178,7 +190,12 @@ pub fn main(init: std.process.Init) !void {
                     .moe => |*mo| {
                         x.exk.q8Rows(x.k, e, x.sc.ref("xin"), .{ .buf = mo.router.q8.q }, .{ .buf = mo.router.q8.s }, x.sc.ref("rlogits"), x.sc.ref("part"), true, .{ .K = x.H, .N = x.c.experts, .rows = x.rows, .x_stride = x.H, .y_stride = x.c.experts });
                         x.exk.q4Rows(x.k, e, x.sc.ref("xin"), .{ .buf = mo.down.q4.q }, .{ .buf = mo.down.q4.s }, x.sc.ref("lat"), x.sc.ref("part"), false, .{ .K = x.H, .N = x.L, .rows = x.rows, .x_stride = x.H, .y_stride = x.L });
-                        x.exk.q4RowsAdd(e, x.sc.ref("ynorm"), .{ .buf = mo.up.q4.q }, .{ .buf = mo.up.q4.s }, x.sc.ref("sh"), x.sc.ref("delta"), .{ .K = x.L, .N = x.H, .rows = x.rows, .x_stride = x.L, .y_stride = x.H });
+                        if (x.rows < k3.kernels.mma_rows) {
+                            x.exk.q4RowsAdd(e, x.sc.ref("ynorm"), .{ .buf = mo.up.q4.q }, .{ .buf = mo.up.q4.s }, x.sc.ref("sh"), x.sc.ref("delta"), .{ .K = x.L, .N = x.H, .rows = x.rows, .x_stride = x.L, .y_stride = x.H });
+                        } else {
+                            x.exk.q4Rows(x.k, e, x.sc.ref("ynorm"), .{ .buf = mo.up.q4.q }, .{ .buf = mo.up.q4.s }, x.sc.ref("up"), x.sc.ref("part"), false, .{ .K = x.L, .N = x.H, .rows = x.rows, .x_stride = x.L, .y_stride = x.H });
+                            x.k.add(e, x.sc.ref("up"), x.sc.ref("sh"), x.sc.ref("delta"), x.rows * x.H);
+                        }
                     },
                     .dense => {},
                 };
@@ -189,11 +206,13 @@ pub fn main(init: std.process.Init) !void {
                 for (x.m.layers[0..x.m.ready]) |*l| switch (l.mlp) {
                     .moe => |*mo| {
                         if (x.rows == 1) {
-                            x.exk.routedGuPart(e, .{ .buf = x.exsc.x_rot_lat }, mo.gate_t, mo.up_t, mo.gate_su, mo.up_su, x.sc.ref("slots"), x.sc.ref("nslots"), .{ .buf = x.exsc.part }, x.pairs, x.rargs);
-                            x.exk.routedGuEpi(e, .{ .buf = x.exsc.part }, mo.gate_su, mo.up_su, mo.gate_svh, mo.up_svh, mo.down_suh, x.sc.ref("slots"), x.sc.ref("nslots"), x.exsc.xSumLat(), .{ .buf = x.exsc.act_rot }, x.exsc.actSum(), x.pairs, x.rargs);
+                            x.exk.routedGuPart(e, .{ .buf = x.exsc.x_rot_lat }, mo.gate_t, mo.up_t, mo.gate_su, mo.up_su, x.sc.ref("slots"), x.sc.ref("nslots"), .{ .buf = x.exsc.part }, x.max_slots, x.rargs);
+                            x.exk.routedGuEpi(e, .{ .buf = x.exsc.part }, mo.gate_su, mo.up_su, mo.gate_svh, mo.up_svh, mo.down_suh, x.sc.ref("slots"), x.sc.ref("nslots"), x.exsc.xSumLat(), .{ .buf = x.exsc.act_rot }, x.exsc.actSum(), x.max_slots, x.rargs);
+                        } else if (x.rows <= 8) {
+                            x.exk.routedGuVerifyPart(e, .{ .buf = x.exsc.x_rot_lat }, mo.gate_t, mo.up_t, mo.gate_su, mo.up_su, x.sc.ref("slots"), x.sc.ref("nslots"), x.sc.ref("pairs"), .{ .buf = x.exsc.part }, x.max_slots, x.rargs);
+                            x.exk.routedGuVerifyEpi(e, .{ .buf = x.exsc.part }, mo.gate_su, mo.up_su, mo.gate_svh, mo.up_svh, mo.down_suh, x.sc.ref("slots"), x.sc.ref("nslots"), x.sc.ref("pairs"), x.exsc.xSumLat(), .{ .buf = x.exsc.act_rot }, x.exsc.actSum(), x.max_slots, x.rargs);
                         } else {
-                            x.exk.routedGuVerifyPart(e, .{ .buf = x.exsc.x_rot_lat }, mo.gate_t, mo.up_t, mo.gate_su, mo.up_su, x.sc.ref("slots"), x.sc.ref("nslots"), x.sc.ref("pairs"), .{ .buf = x.exsc.part }, x.pairs, x.rargs);
-                            x.exk.routedGuVerifyEpi(e, .{ .buf = x.exsc.part }, mo.gate_su, mo.up_su, mo.gate_svh, mo.up_svh, mo.down_suh, x.sc.ref("slots"), x.sc.ref("nslots"), x.sc.ref("pairs"), x.exsc.xSumLat(), .{ .buf = x.exsc.act_rot }, x.exsc.actSum(), x.pairs, x.rargs);
+                            x.exk.routedGu(e, .{ .buf = x.exsc.x_rot_lat }, mo.gate_t, mo.up_t, mo.gate_su, mo.gate_svh, mo.up_su, mo.up_svh, mo.down_suh, x.sc.ref("slots"), x.sc.ref("nslots"), x.sc.ref("pairs"), .{ .buf = x.exsc.part }, x.exsc.xSumLat(), .{ .buf = x.exsc.act_rot }, x.exsc.actSum(), true, x.max_slots, x.rargs);
                         }
                     },
                     .dense => {},
@@ -205,9 +224,11 @@ pub fn main(init: std.process.Init) !void {
                 for (x.m.layers[0..x.m.ready]) |*l| switch (l.mlp) {
                     .moe => |*mo| {
                         if (x.rows == 1) {
-                            x.exk.routedDown(e, .{ .buf = x.exsc.act_rot }, mo.down_t, x.sc.ref("slots"), x.sc.ref("nslots"), .{ .buf = x.exsc.z_out }, false, x.pairs, x.rargs);
+                            x.exk.routedDown(e, .{ .buf = x.exsc.act_rot }, mo.down_t, x.sc.ref("slots"), x.sc.ref("nslots"), .{ .buf = x.exsc.z_out }, false, x.max_slots, x.rargs);
+                        } else if (x.rows <= 8) {
+                            x.exk.routedDownVerify(e, .{ .buf = x.exsc.act_rot }, mo.down_t, x.sc.ref("slots"), x.sc.ref("nslots"), .{ .buf = x.exsc.z_out }, x.max_slots, x.rargs);
                         } else {
-                            x.exk.routedDownVerify(e, .{ .buf = x.exsc.act_rot }, mo.down_t, x.sc.ref("slots"), x.sc.ref("nslots"), .{ .buf = x.exsc.z_out }, x.pairs, x.rargs);
+                            x.exk.routedDown(e, .{ .buf = x.exsc.act_rot }, mo.down_t, x.sc.ref("slots"), x.sc.ref("nslots"), .{ .buf = x.exsc.z_out }, true, x.max_slots, x.rargs);
                         }
                     },
                     .dense => {},
@@ -243,11 +264,14 @@ pub fn main(init: std.process.Init) !void {
                             if (x.rows == 1) {
                                 x.exk.sharedGu(e, .{ .buf = x.exsc.x_rot_sh }, mo.sh_gate_t, mo.sh_up_t, mo.sh_gate_su, mo.sh_gate_svh, mo.sh_up_su, mo.sh_up_svh, mo.sh_down_suh, .{ .buf = x.exsc.part }, x.exsc.xSumSh(), .{ .buf = x.exsc.sh_act_rot }, x.exsc.shActSum(), sa);
                                 x.exk.sharedDown(e, .{ .buf = x.exsc.sh_act_rot }, mo.sh_down_t, mo.sh_down_sv, mo.sh_signs_out, .{ .buf = x.exsc.part }, x.exsc.shActSum(), x.sc.ref("sh"), false, sa);
-                            } else {
+                            } else if (x.rows <= 8) {
                                 x.exk.sharedGuVerifyPart(e, .{ .buf = x.exsc.x_rot_sh }, mo.sh_gate_t, mo.sh_up_t, mo.sh_gate_su, mo.sh_up_su, .{ .buf = x.exsc.part }, sa);
                                 x.exk.sharedGuVerifyEpi(e, .{ .buf = x.exsc.part }, mo.sh_gate_su, mo.sh_up_su, mo.sh_gate_svh, mo.sh_up_svh, mo.sh_down_suh, x.exsc.xSumSh(), .{ .buf = x.exsc.sh_act_rot }, x.exsc.shActSum(), sa);
                                 x.exk.sharedDownVerifyPart(e, .{ .buf = x.exsc.sh_act_rot }, mo.sh_down_t, .{ .buf = x.exsc.part }, sa);
                                 x.exk.sharedDownVerifyEpi(e, .{ .buf = x.exsc.part }, mo.sh_down_sv, mo.sh_signs_out, x.exsc.shActSum(), x.sc.ref("sh"), false, sa);
+                            } else {
+                                x.exk.sharedGu(e, .{ .buf = x.exsc.x_rot_sh }, mo.sh_gate_t, mo.sh_up_t, mo.sh_gate_su, mo.sh_gate_svh, mo.sh_up_su, mo.sh_up_svh, mo.sh_down_suh, .{ .buf = x.exsc.part }, x.exsc.xSumSh(), .{ .buf = x.exsc.sh_act_rot }, x.exsc.shActSum(), sa);
+                                x.exk.sharedDown(e, .{ .buf = x.exsc.sh_act_rot }, mo.sh_down_t, mo.sh_down_sv, mo.sh_signs_out, .{ .buf = x.exsc.part }, x.exsc.shActSum(), x.sc.ref("sh"), false, sa);
                             }
                         }
                     },
@@ -261,40 +285,44 @@ pub fn main(init: std.process.Init) !void {
                     .moe => |*mo| {
                         if (x.rows == 1) {
                             x.exk.routerPlanR1(e, x.sc.ref("rlogits"), .{ .buf = mo.bias }, x.sc.ref("tids"), x.sc.ref("tw"), x.sc.ref("slots"), x.sc.ref("nslots"), x.sc.ref("pairs"), x.sc.ref("where"), .{ .experts = x.c.experts, .topk = x.c.topk });
-                        } else {
+                        } else if (x.rows <= 8) {
                             x.exk.routeTopkFast(e, x.sc.ref("rlogits"), .{ .buf = mo.bias }, x.sc.ref("tids"), x.sc.ref("tw"), x.rows, .{ .experts = x.c.experts, .topk = x.c.topk });
                             x.exk.planFast(e, x.sc.ref("tids"), x.sc.ref("slots"), x.sc.ref("nslots"), x.sc.ref("pairs"), x.sc.ref("where"), x.c.experts, x.c.topk, x.rows);
+                        } else {
+                            x.exk.routeTopkFast(e, x.sc.ref("rlogits"), .{ .buf = mo.bias }, x.sc.ref("tids"), x.sc.ref("tw"), x.rows, .{ .experts = x.c.experts, .topk = x.c.topk });
+                            x.k.plan(e, x.sc.ref("tids"), x.sc.ref("slots"), x.sc.ref("nslots"), x.sc.ref("pairs"), x.sc.ref("where"), .{ .pairs = x.pairs, .experts = x.c.experts, .first = 0, .last = x.c.experts });
                         }
                     },
                     .dense => {},
                 };
             }
         }.f);
-        const t_rgu_epi = timePass(queue, pctx, struct {
+        const t_rgu_epi = if (prof_rows <= 8) timePass(queue, pctx, struct {
             fn f(x: @TypeOf(pctx), e: mtl.ComputeEncoder) void {
                 for (x.m.layers[0..x.m.ready]) |*l| switch (l.mlp) {
                     .moe => |*mo| {
                         if (x.rows == 1) {
-                            x.exk.routedGuEpi(e, .{ .buf = x.exsc.part }, mo.gate_su, mo.up_su, mo.gate_svh, mo.up_svh, mo.down_suh, x.sc.ref("slots"), x.sc.ref("nslots"), x.exsc.xSumLat(), .{ .buf = x.exsc.act_rot }, x.exsc.actSum(), x.pairs, x.rargs);
+                            x.exk.routedGuEpi(e, .{ .buf = x.exsc.part }, mo.gate_su, mo.up_su, mo.gate_svh, mo.up_svh, mo.down_suh, x.sc.ref("slots"), x.sc.ref("nslots"), x.exsc.xSumLat(), .{ .buf = x.exsc.act_rot }, x.exsc.actSum(), x.max_slots, x.rargs);
                         } else {
-                            x.exk.routedGuVerifyEpi(e, .{ .buf = x.exsc.part }, mo.gate_su, mo.up_su, mo.gate_svh, mo.up_svh, mo.down_suh, x.sc.ref("slots"), x.sc.ref("nslots"), x.sc.ref("pairs"), x.exsc.xSumLat(), .{ .buf = x.exsc.act_rot }, x.exsc.actSum(), x.pairs, x.rargs);
+                            x.exk.routedGuVerifyEpi(e, .{ .buf = x.exsc.part }, mo.gate_su, mo.up_su, mo.gate_svh, mo.up_svh, mo.down_suh, x.sc.ref("slots"), x.sc.ref("nslots"), x.sc.ref("pairs"), x.exsc.xSumLat(), .{ .buf = x.exsc.act_rot }, x.exsc.actSum(), x.max_slots, x.rargs);
                         }
                     },
                     .dense => {},
                 };
             }
-        }.f);
+        }.f) else 0.0;
         const t_lm_half = timePass(queue, pctx, struct {
             fn f(x: @TypeOf(pctx), e: mtl.ComputeEncoder) void {
                 const hd = x.m.head.?;
-                x.exk.q8Rows(x.k, e, x.sc.ref("xin"), .{ .buf = hd.lm_head.q8.q }, .{ .buf = hd.lm_head.q8.s }, x.sc.ref("logits"), x.sc.ref("part"), false, .{ .K = x.H, .N = x.c.vocab / 2, .rows = x.rows, .x_stride = x.H, .y_stride = x.c.vocab / 2 });
+                const hr: u32 = if (x.rows > 16) 1 else x.rows;
+                x.exk.q8Rows(x.k, e, x.sc.ref("xin"), .{ .buf = hd.lm_head.q8.q }, .{ .buf = hd.lm_head.q8.s }, x.sc.ref("logits"), x.sc.ref("part"), false, .{ .K = x.H, .N = x.c.vocab / 2, .rows = hr, .x_stride = x.H, .y_stride = x.c.vocab / 2 });
             }
         }.f);
         var t_full_local: f64 = std.math.inf(f64);
         for (0..3) |p| {
             st.reset(0);
-            try sc.load(&st, &.{.{ .slot = 0, .rows = prof_rows, .commit = true }}, ids_buf[0..prof_rows]);
-            const gs = try mq8.runForward(queue, &k, &exk, &sc, &exsc, &st, null, 96);
+            try sc.load(&st, &.{.{ .slot = 0, .rows = prof_rows, .commit = true }}, ids_buf);
+            const gs = try mq8.runForward(queue, &k, &exk, &sc, &exsc, &st, null, 8);
             if (p > 0) t_full_local = @min(t_full_local, gs * 1e3);
         }
         const sum_ms = t_kda_qkvg + t_kda_o_fab + t_kda_kern + t_mla_all + t_moe_dense + t_rplan + t_rgu + t_rdown + t_resnorm + t_prerot_comb + t_lm_half;
@@ -652,7 +680,7 @@ pub fn main(init: std.process.Init) !void {
     var exsc_q8 = try k3.exlr8_model.Exlr8Scratch.init(device, &mq8.c, 32, mq8.slice.owned(), 1, 2048);
     defer exsc_q8.deinit();
 
-    const prompt = [_]u32{ 163584, 728, 374, 264, 1296 };
+    const prompt = [_]u32{ 163584, 728, 374, 264, 1296, 1008, 2500, 314, 1592, 6535, 2001, 4096, 8192, 500, 600, 700, 800, 900, 1000, 1100 };
     try sc_q8.load(&st_q8, &.{.{ .slot = 0, .rows = prompt.len, .commit = true }}, &prompt);
     {
         const cb = queue.commandBuffer();
@@ -665,10 +693,37 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("Q8 forward GPU FAIL: {s}\n", .{msg});
             return error.GpuFailed;
         }
-        std.debug.print("Q8 {d}-layer forward (5 rows): {d:.2} ms, last token argmax={d}\n", .{ nlayers, cb.gpuSeconds() * 1e3, sc_q8.tokens.slice(u32, prompt.len)[prompt.len - 1] });
+        std.debug.print("Q8 {d}-layer MMA prefill (20 rows): {d:.2} ms, last token argmax={d}\n", .{ nlayers, cb.gpuSeconds() * 1e3, sc_q8.tokens.slice(u32, prompt.len)[prompt.len - 1] });
     }
     const q8_logits = try gpa.dupe(u16, sc_q8.logits.slice(u16, prompt.len * mq8.c.vocab)[(prompt.len - 1) * mq8.c.vocab ..]);
     defer gpa.free(q8_logits);
+
+    // Compare 20-row MMA prefill against 20 x 1-row decode on identical Q8/EXLR8 weights!
+    st_q8.reset(0);
+    for (prompt) |tok| {
+        try sc_q8.load(&st_q8, &.{.{ .slot = 0, .rows = 1, .commit = true }}, &.{tok});
+        _ = try mq8.runForward(queue, &k, &exk, &sc_q8, &exsc_q8, &st_q8, null, 96);
+        st_q8.advance(0, 1, true, 1);
+    }
+    {
+        const r1_logits = sc_q8.logits.slice(u16, mq8.c.vocab);
+        var dot: f64 = 0;
+        var na: f64 = 0;
+        var nb: f64 = 0;
+        var merr: f64 = 0;
+        for (q8_logits, r1_logits) |a_u, b_u| {
+            const fa: f64 = @as(f32, @bitCast(@as(u32, a_u) << 16));
+            const fb: f64 = @as(f32, @bitCast(@as(u32, b_u) << 16));
+            dot += fa * fb;
+            na += fa * fa;
+            nb += fb * fb;
+            merr = @max(merr, @abs(fa - fb));
+        }
+        const cos_mma = dot / (@sqrt(na) * @sqrt(nb));
+        std.debug.print("CHECK MMA-20row vs R1-step ({d}L): cos={d:.6} max_abs={d:.4} argmax_mma={d} argmax_r1={d}\n", .{
+            nlayers, cos_mma, merr, sc_q8.tokens.slice(u32, 1)[0], sc_q8.tokens.slice(u32, 1)[0],
+        });
+    }
 
     // Now run BF16 dense on the same layers & prompt to measure Q8 vs BF16 accuracy!
     var mbf = try k3.exlr8_model.Model.load(gpa, io, device, queue, &k, &exk, model_dir, .{

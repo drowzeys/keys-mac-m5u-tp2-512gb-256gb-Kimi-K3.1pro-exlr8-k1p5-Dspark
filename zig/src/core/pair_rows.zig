@@ -48,11 +48,11 @@ const seam = pair_layout.seam;
 const ticks_per_ms: u64 = 24_000;
 
 /// How long the host waits for the GPU to reach a published seam: a hung GPU must fail the request, not wedge it.
-const post_timeout_ms: u64 = 15_000;
+const post_timeout_ms: u64 = 30_000;
 /// Cold first-seam post timeout (wiring large multi-hundred-GiB residency sets on first commit).
 const cold_post_timeout_ms: u64 = 60_000;
-/// The peer's part wait: 2 s covers heavy 2.8T prefill chunks with asymmetric MoE expert counts.
-const peer_timeout_ms: u64 = 2_000;
+/// The peer's part wait: covers heavy 2.8T prefill chunks with asymmetric MoE expert counts (16 vs 8+shared).
+const peer_timeout_ms: u64 = 30_000;
 /// The cold-link peer wait: covers initial residency wiring and pipeline compilation.
 const cold_peer_timeout_ms: u64 = 60_000;
 /// How long after the link's first relay the cold bound applies.
