@@ -402,3 +402,124 @@ kernel void k3_mla_merge_sparse(device const float* partial [[buffer(0)]], devic
   }
   for (int i = 0; i < 2; ++i) olat[(r * a.heads + hl) * LAT + 2 * t + i] = acc[i] / L;
 }
+
+// ============================================================================
+// Tree-MLA + Tree-DSA (ancestor bitmask for intra-tree keys k >= tree_base)
+// + In-place winning-path KV compaction (safe because path[i] >= i in topo order!).
+// ============================================================================
+kernel void k3_mla_attend_tree(device const bfloat* q [[buffer(0)]], device const float* qlat [[buffer(1)]],
+                               device const MlaRow* rows [[buffer(2)]], device float* partial [[buffer(3)]],
+                               device const uint* tree_mask [[buffer(4)]], constant uint& tree_base [[buffer(5)]],
+                               constant MlaArgs& a [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]],
+                               uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                               uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup bfloat tile[TILE * KEY];
+  const uint r = tg.z, s = tg.y, hl = tg.x * nsg + sg;
+  const uint n = rows[r].pos + 1;
+  const uint2 span = k3_split(n, s);
+  if (span.x >= span.y) return;
+  const uint mask = tree_mask[r];
+  device const bfloat* keys = k3_keys(a, rows[r]);
+  const bool live = hl < a.heads;
+  float qv[16], qr[2], o[16], m = -INFINITY, l = 0.0f;
+  for (int i = 0; i < 16; ++i) qv[i] = live ? qlat[(r * a.heads + hl) * LAT + 16 * lane + i] : 0.0f, o[i] = 0.0f;
+  for (int i = 0; i < 2; ++i) qr[i] = live ? float(q[r * a.q_stride + hl * QD + NOPE + 2 * lane + i]) : 0.0f;
+  for (uint k0 = span.x; k0 < span.y; k0 += TILE) {
+    const uint kn = min(TILE, span.y - k0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = t; i < kn * KEY / 4; i += nsg * 32)
+      ((threadgroup uint2*)tile)[i] = ((device const uint2*)(keys + k0 * KEY))[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = 0; j < kn; ++j) {
+      const uint kpos = k0 + j;
+      if (kpos >= tree_base && ((mask >> (kpos - tree_base)) & 1u) == 0u) continue;
+      threadgroup const bfloat* key = tile + j * KEY;
+      float p = 0.0f;
+      for (int i = 0; i < 16; ++i) p = fma(qv[i], float(key[16 * lane + i]), p);
+      for (int i = 0; i < 2; ++i) p = fma(qr[i], float(key[LAT + 2 * lane + i]), p);
+      const float sc = simd_sum(p) * a.scale;
+      const float mn = max(m, sc), corr = precise::exp(m - mn), e = precise::exp(sc - mn);
+      l = fma(l, corr, e);
+      for (int i = 0; i < 16; ++i) o[i] = fma(e, float(key[16 * lane + i]), o[i] * corr);
+      m = mn;
+    }
+  }
+  if (!live) return;
+  device float* out = partial + ((r * a.heads + hl) * SPLITS + s) * (LAT + 2);
+  if (lane == 0) out[0] = m, out[1] = l;
+  for (int i = 0; i < 16; ++i) out[2 + 16 * lane + i] = o[i];
+}
+
+kernel void k3_dsa_scores_tree(device const float* q [[buffer(0)]], device const float* w [[buffer(1)]],
+                               device const MlaRow* rows [[buffer(2)]], device float* score [[buffer(3)]],
+                               device const uint* tree_mask [[buffer(4)]], constant uint& tree_base [[buffer(5)]],
+                               constant DsaIndexArgs& a [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                               uint t [[thread_index_in_threadgroup]]) {
+  constexpr uint BLOCK = 2u;
+  constexpr uint THREADS = 128u;
+  threadgroup float qs[DSA_IH * DSA_ID];
+  threadgroup float ws[DSA_IH];
+  const uint r = tg.y;
+  const MlaRow row = rows[r];
+  const uint mask = tree_mask[r];
+  device const float* qr = q + ulong(r) * (DSA_IH * DSA_ID);
+  for (uint i = t; i < DSA_IH * DSA_ID; i += THREADS) qs[i] = qr[i];
+  if (t < DSA_IH) ws[t] = w[ulong(r) * DSA_IH + t] * a.head_scale;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint kbase = tg.x * (THREADS * BLOCK) + t;
+  float d[BLOCK][DSA_IH];
+  for (uint b = 0u; b < BLOCK; ++b)
+    for (uint h = 0u; h < DSA_IH; ++h) d[b][h] = 0.0f;
+  device const bfloat* kb[BLOCK];
+  uint kk[BLOCK];
+  for (uint b = 0u; b < BLOCK; ++b) {
+    kk[b] = kbase + b * THREADS;
+    kb[b] = a.idx_cache + (ulong(row.slot) * a.slot_keys + min(kk[b], row.pos)) * DSA_ID;
+  }
+  for (uint i = 0u; i < DSA_ID; ++i) {
+    float kv[BLOCK];
+    for (uint b = 0u; b < BLOCK; ++b) kv[b] = kk[b] <= row.pos ? float(kb[b][i]) : 0.0f;
+    for (uint h = 0u; h < DSA_IH; ++h) {
+      const float qv = qs[h * DSA_ID + i];
+      for (uint b = 0u; b < BLOCK; ++b) d[b][h] = fma(qv, kv[b], d[b][h]);
+    }
+  }
+  for (uint b = 0u; b < BLOCK; ++b) {
+    const uint k = kk[b];
+    if (k > row.pos) continue;
+    if (k >= tree_base && ((mask >> (k - tree_base)) & 1u) == 0u) {
+      score[ulong(r) * a.score_stride + k] = -INFINITY;
+      continue;
+    }
+    float s = 0.0f;
+    for (uint h = 0u; h < DSA_IH; ++h) s = fma(ws[h], max(d[b][h] * a.key_scale, 0.0f), s);
+    score[ulong(r) * a.score_stride + k] = s;
+  }
+}
+
+struct MlaCompactArgs {
+  device bfloat* mla_cache;
+  device bfloat* idx_cache;
+  uint slot, slot_keys, base_pos, path_len, has_idx;
+  uint path[16];
+};
+
+// In-place sequential compaction of winning tree path into contiguous [base_pos .. base_pos + path_len).
+// Grid: (1, 1, 1), threadgroup: (256, 1, 1) — runs in ~1 us per MLA layer!
+kernel void k3_mla_compact(constant MlaCompactArgs& a [[buffer(0)]], uint t [[thread_index_in_threadgroup]]) {
+  device bfloat* mbase = a.mla_cache + ulong(a.slot) * a.slot_keys * KEY;
+  device bfloat* ibase = a.has_idx ? (a.idx_cache + ulong(a.slot) * a.slot_keys * DSA_ID) : nullptr;
+  for (uint i = 0u; i < a.path_len; ++i) {
+    const uint src = a.path[i];
+    if (src != i) {
+      const ulong dst_off = ulong(a.base_pos + i) * KEY;
+      const ulong src_off = ulong(a.base_pos + src) * KEY;
+      for (uint c = t; c < KEY; c += 256u) mbase[dst_off + c] = mbase[src_off + c];
+      if (a.has_idx && t < DSA_ID) {
+        ibase[ulong(a.base_pos + i) * DSA_ID + t] = ibase[ulong(a.base_pos + src) * DSA_ID + t];
+      }
+      threadgroup_barrier(mem_flags::mem_device);
+    }
+  }
+}

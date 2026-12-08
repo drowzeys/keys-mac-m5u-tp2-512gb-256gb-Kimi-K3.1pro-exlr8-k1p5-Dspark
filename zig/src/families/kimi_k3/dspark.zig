@@ -263,6 +263,10 @@ const SlotRing = struct {
     held: [max_block]u32 = @splat(0),
     conf: [max_block]f32 = @splat(0),
     held_len: u32 = 0,
+    tree_tokens: [16]u32 = @splat(0),
+    tree_parents: [16]i32 = @splat(-1),
+    tree_reach: [16]f32 = @splat(0),
+    tree_len: u32 = 0,
 
     fn init(device: mtl.Device, c: *const DsparkConfig) !SlotRing {
         var r = SlotRing{};
@@ -280,6 +284,7 @@ const SlotRing = struct {
         r.ctx_end = 0;
         r.ctx_valid = 0;
         r.held_len = 0;
+        r.tree_len = 0;
     }
 
     fn deinit(r: *SlotRing) void {
@@ -805,6 +810,7 @@ pub const Dspark = struct {
         ring.ctx_end = snap.ctx_end;
         ring.ctx_valid = snap.ctx_valid;
         ring.held_len = 0;
+        ring.tree_len = 0;
         const per_buf: usize = @as(usize, snap.rows) * d.c.kvDim() * 2;
         if (per_buf > 0 and snap.data.len == @as(usize, d.c.num_layers) * 2 * per_buf) {
             var off: usize = 0;
@@ -827,8 +833,65 @@ pub const Dspark = struct {
         return d.slots[slot].conf[0..d.slots[slot].held_len];
     }
 
+    pub fn treeLen(d: *const Dspark, slot: u32) u32 {
+        return d.slots[slot].tree_len;
+    }
+
+    pub fn treeTokensSlice(d: *const Dspark, slot: u32) []const u32 {
+        return d.slots[slot].tree_tokens[0..d.slots[slot].tree_len];
+    }
+
+    pub fn treeParentsSlice(d: *const Dspark, slot: u32) []const i32 {
+        return d.slots[slot].tree_parents[0..d.slots[slot].tree_len];
+    }
+
+    pub fn treeReachSlice(d: *const Dspark, slot: u32) []const f32 {
+        return d.slots[slot].tree_reach[0..d.slots[slot].tree_len];
+    }
+
     pub fn clearHeld(d: *Dspark, slot: u32) void {
-        if (slot < d.slots.len) d.slots[slot].held_len = 0;
+        if (slot < d.slots.len) {
+            d.slots[slot].held_len = 0;
+            d.slots[slot].tree_len = 0;
+        }
+    }
+
+    /// Compact a non-contiguous topological winning path in `d.taps_buf` to contiguous rows `[0..path.len)`.
+    /// Safe in-place because `row_off + path[i] >= i` for every `i` in topological order.
+    pub fn compactTapsInPlace(d: *Dspark, row_off: u32, path: []const u32) u32 {
+        var noncontig = false;
+        for (path, 0..) |p, i| {
+            if (p != i) {
+                noncontig = true;
+                break;
+            }
+        }
+        if (!noncontig) return row_off;
+        const row_bytes: usize = @as(usize, d.c.num_taps) * d.c.hidden * 2;
+        const buf = d.taps_buf.slice(u8, @as(usize, d.max_absorb_rows) * row_bytes);
+        for (path, 0..) |src_idx, dst_idx| {
+            const s_idx: usize = @as(usize, row_off) + src_idx;
+            if (s_idx != dst_idx) {
+                @memcpy(buf[dst_idx * row_bytes ..][0..row_bytes], buf[s_idx * row_bytes ..][0..row_bytes]);
+            }
+        }
+        return 0;
+    }
+
+    /// Absorb a (possibly non-contiguous) winning tree path into `slot`'s KV ring at `start_pos`.
+    pub fn absorbPath(
+        d: *Dspark,
+        queue: mtl.Queue,
+        k: *const kernels.Kernels,
+        exk: *const ek.Exlr8Kernels,
+        slot: u32,
+        start_pos: u32,
+        row_off: u32,
+        path: []const u32,
+    ) !void {
+        if (path.len == 0) return;
+        const off = d.compactTapsInPlace(row_off, path);
+        try d.absorb(queue, k, exk, slot, start_pos, off, @intCast(path.len));
     }
 
     fn encodeAbsorb(
@@ -1237,7 +1300,518 @@ pub const Dspark = struct {
             prev = best_id;
         }
         sr.held_len = depth;
+        sr.tree_len = 0;
         return depth;
+    }
+
+    fn runDraftGpuPass(
+        d: *Dspark,
+        queue: mtl.Queue,
+        k: *const kernels.Kernels,
+        exk: *const ek.Exlr8Kernels,
+        target_head: *const exm.Head,
+        slot: u32,
+        absorb_start_pos: u32,
+        absorb_row_off: u32,
+        absorb_rows: u32,
+        in_tokens: []const u32,
+        anchor_pos: u32,
+    ) !f64 {
+        const c = &d.c;
+        const depth: u32 = @intCast(in_tokens.len);
+        const H = c.hidden;
+        const sr = &d.slots[slot];
+
+        // 1. CPU embedding lookup: in_tokens[0..depth] -> d.res
+        {
+            const row_bytes: usize = @as(usize, H) * 2;
+            const dst = d.res.slice(u8, @as(usize, depth) * row_bytes);
+            const src_base = target_head.vocab_map.bytes;
+            for (in_tokens, 0..) |tok, r| {
+                @memcpy(dst[r * row_bytes ..][0..row_bytes], src_base[target_head.embed_off + @as(usize, tok) * row_bytes ..][0..row_bytes]);
+            }
+        }
+
+        if (absorb_rows >= kernels.mma_rows) {
+            try d.absorb(queue, k, exk, slot, absorb_start_pos, absorb_row_off, absorb_rows);
+            return d.runDraftGpuPass(queue, k, exk, target_head, slot, 0, 0, 0, in_tokens, anchor_pos);
+        }
+
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const cb = queue.commandBuffer();
+        const e = cb.compute(.concurrent);
+
+        if (absorb_rows > 0) {
+            d.encodeAbsorb(e, k, exk, slot, absorb_start_pos, absorb_row_off, absorb_rows, true);
+            d.finishAbsorb(slot, absorb_start_pos, absorb_rows);
+        }
+
+        const rope_args = DsparkRopeArgs{
+            .rows = depth,
+            .n_q_heads = c.n_q_heads,
+            .n_kv_heads = c.n_kv_heads,
+            .head_dim = c.head_dim,
+            .start_pos = anchor_pos,
+            .ring_mask = c.sliding_window - 1,
+            .eps = c.eps,
+            .rope_theta = c.rope_theta,
+        };
+        const attn_args = DsparkAttendArgs{
+            .rows = depth,
+            .n_q_heads = c.n_q_heads,
+            .n_kv_heads = c.n_kv_heads,
+            .head_dim = c.head_dim,
+            .anchor_pos = anchor_pos,
+            .ctx_valid = sr.ctx_valid,
+            .window = c.sliding_window,
+            .ring_mask = c.sliding_window - 1,
+            .is_causal = @intFromBool(c.is_causal),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.head_dim))),
+        };
+
+        for (0..c.num_layers) |li| {
+            const lw = d.layers[li].?;
+            e.setPipeline(d.pipes.res_norm);
+            e.setBuffer(d.res, 0, 0);
+            e.setBuffer(d.delta, 0, 1);
+            e.setBuffer(lw.in_norm, 0, 2);
+            e.setBuffer(d.normed, 0, 3);
+            e.setValue(DsparkNormArgs{ .D = H, .rows = depth, .add_res = @intFromBool(li > 0), .eps = c.eps }, 4);
+            e.dispatchGroups(mtl.Size.of(depth, 1, 1), mtl.Size.of(512, 1, 1));
+            e.barrier();
+
+            matRows(k, exk, e, .{ .buf = d.normed }, lw.q_proj, .{ .buf = d.q_buf }, .{ .buf = d.part }, H, c.qDim(), depth);
+            matRows(k, exk, e, .{ .buf = d.normed }, lw.k_proj, .{ .buf = d.k_blk }, .{ .buf = d.part }, H, c.kvDim(), depth);
+            matRows(k, exk, e, .{ .buf = d.normed }, lw.v_proj, .{ .buf = d.v_blk }, .{ .buf = d.part }, H, c.kvDim(), depth);
+            e.barrier();
+
+            e.setPipeline(d.pipes.qk_rope);
+            e.setBuffer(d.q_buf, 0, 0);
+            e.setBuffer(d.k_blk, 0, 1);
+            e.setBuffer(lw.q_norm, 0, 2);
+            e.setBuffer(lw.k_norm, 0, 3);
+            e.setValue(rope_args, 4);
+            e.dispatchGroups(mtl.Size.of(c.n_q_heads + c.n_kv_heads, depth, 1), mtl.Size.of(32, 1, 1));
+            e.barrier();
+
+            e.setPipeline(d.pipes.attend);
+            e.setBuffer(d.q_buf, 0, 0);
+            e.setBuffer(d.k_blk, 0, 1);
+            e.setBuffer(d.v_blk, 0, 2);
+            e.setBuffer(sr.k_ring[li].?, 0, 3);
+            e.setBuffer(sr.v_ring[li].?, 0, 4);
+            e.setBuffer(d.attn_out, 0, 5);
+            e.setValue(attn_args, 6);
+            e.dispatchGroups(mtl.Size.of(c.n_q_heads, depth, 1), mtl.Size.of(128, 1, 1));
+            e.barrier();
+
+            matRows(k, exk, e, .{ .buf = d.attn_out }, lw.o_proj, .{ .buf = d.delta }, .{ .buf = d.part }, c.qDim(), H, depth);
+            e.barrier();
+
+            e.setPipeline(d.pipes.res_norm);
+            e.setBuffer(d.res, 0, 0);
+            e.setBuffer(d.delta, 0, 1);
+            e.setBuffer(lw.post_norm, 0, 2);
+            e.setBuffer(d.normed, 0, 3);
+            e.setValue(DsparkNormArgs{ .D = H, .rows = depth, .add_res = 1, .eps = c.eps }, 4);
+            e.dispatchGroups(mtl.Size.of(depth, 1, 1), mtl.Size.of(512, 1, 1));
+            e.barrier();
+
+            matRows(k, exk, e, .{ .buf = d.normed }, lw.gate_proj, .{ .buf = d.gate_buf }, .{ .buf = d.part }, H, c.inter, depth);
+            matRows(k, exk, e, .{ .buf = d.normed }, lw.up_proj, .{ .buf = d.up_buf }, .{ .buf = d.part }, H, c.inter, depth);
+            e.barrier();
+
+            const total_mlp: u32 = depth * c.inter;
+            e.setPipeline(d.pipes.silu_mul);
+            e.setBuffer(d.gate_buf, 0, 0);
+            e.setBuffer(d.up_buf, 0, 1);
+            e.setBuffer(d.act_buf, 0, 2);
+            e.setValue(total_mlp, 3);
+            e.dispatchGroups(mtl.Size.of((total_mlp + 255) / 256, 1, 1), mtl.Size.of(256, 1, 1));
+            e.barrier();
+
+            matRows(k, exk, e, .{ .buf = d.act_buf }, lw.down_proj, .{ .buf = d.delta }, .{ .buf = d.part }, c.inter, H, depth);
+            e.barrier();
+        }
+
+        e.setPipeline(d.pipes.res_norm);
+        e.setBuffer(d.res, 0, 0);
+        e.setBuffer(d.delta, 0, 1);
+        e.setBuffer(d.norm, 0, 2);
+        e.setBuffer(d.normed, 0, 3);
+        e.setValue(DsparkNormArgs{ .D = H, .rows = depth, .add_res = 1, .eps = c.eps }, 4);
+        e.dispatchGroups(mtl.Size.of(depth, 1, 1), mtl.Size.of(512, 1, 1));
+        e.barrier();
+
+        matRows(k, exk, e, .{ .buf = d.normed }, d.lm_head, .{ .buf = d.logits }, .{ .buf = d.part }, H, c.vocab, depth);
+        e.barrier();
+
+        const tk_args = DsparkTopkArgs{
+            .vocab = c.vocab,
+            .rows = depth,
+            .blocks = topk_blocks,
+            .per_blk = topk_per_blk,
+            .out_k = topk_cands,
+        };
+        e.setPipeline(d.pipes.topk_stage1);
+        e.setBuffer(d.logits, 0, 0);
+        e.setBuffer(d.stage_ids, 0, 1);
+        e.setBuffer(d.stage_vals, 0, 2);
+        e.setValue(tk_args, 3);
+        e.dispatchGroups(mtl.Size.of(topk_blocks, depth, 1), mtl.Size.of(128, 1, 1));
+        e.barrier();
+
+        e.setPipeline(d.pipes.topk_stage2);
+        e.setBuffer(d.stage_ids, 0, 0);
+        e.setBuffer(d.stage_vals, 0, 1);
+        e.setBuffer(d.cand_ids, 0, 2);
+        e.setBuffer(d.cand_vals, 0, 3);
+        e.setValue(tk_args, 4);
+        e.dispatchGroups(mtl.Size.of(depth, 1, 1), mtl.Size.of(256, 1, 1));
+
+        e.end();
+        cb.commit();
+        cb.wait();
+        if (cb.failure()) |msg| {
+            std.log.err("dspark propose gpu pass failed: {s}", .{msg});
+            return error.GpuFailed;
+        }
+        return cb.gpuSeconds() * 1e3;
+    }
+
+    fn computeConfBases(d: *const Dspark, depth: u32, out: *[max_block]f32) void {
+        const H = d.c.hidden;
+        const cw = d.conf_w orelse {
+            for (0..depth) |s| out[s] = 0.0;
+            return;
+        };
+        const h_bf16 = d.normed.slice(u16, @as(usize, depth) * H);
+        const V8 = @Vector(8, f32);
+        for (0..depth) |step| {
+            const hr = h_bf16[step * H ..][0..H];
+            var acc: V8 = @splat(0.0);
+            var i: usize = 0;
+            while (i < H) : (i += 8) {
+                var hv: V8 = undefined;
+                inline for (0..8) |j| hv[j] = bf16ToF32(hr[i + j]);
+                const wv: V8 = cw[i..][0..8].*;
+                acc += hv * wv;
+            }
+            out[step] = @reduce(.Add, acc) + d.conf_b;
+        }
+    }
+
+    const StepChild = struct { tok: u32 = 0, prob: f32 = 0 };
+
+    fn evalMarkovTopK(
+        d: *const Dspark,
+        prev_tok: u32,
+        row_ids: []const i32,
+        row_vals: []const f32,
+        conf_base: f32,
+        sample_pos: u64,
+        sample_opt: ?SampleOpts,
+        out_k: usize,
+        out: []StepChild,
+    ) usize {
+        const c = &d.c;
+        const rank: usize = c.markov_rank;
+        const V8 = @Vector(8, f32);
+        const use_gumbel = if (sample_opt) |so| (so.temperature > 0 and so.uniformFn != null) else false;
+        const inv_temp: f32 = if (use_gumbel) 1.0 / sample_opt.?.temperature else 1.0;
+
+        var w1_f32: [512]f32 = undefined;
+        const has_markov = rank > 0 and d.markov_w1.len > 0;
+        if (has_markov) {
+            const w1_row = d.markov_w1[@as(usize, prev_tok) * rank ..][0..rank];
+            for (0..rank) |r| w1_f32[r] = bf16ToF32(w1_row[r]);
+        }
+
+        var scores: [topk_cands]f32 = undefined;
+        var rank_scores: [topk_cands]f32 = undefined;
+        var ids_u32: [topk_cands]u32 = undefined;
+        var n: usize = 0;
+        var max_z: f32 = -std.math.inf(f32);
+
+        for (row_ids, row_vals) |cid, base_v| {
+            if (cid < 0) break;
+            const uid: u32 = @intCast(cid);
+            var z: f32 = base_v;
+            if (has_markov) {
+                const w2_row = d.markov_w2[@as(usize, uid) * rank ..][0..rank];
+                var acc: V8 = @splat(0.0);
+                var r: usize = 0;
+                while (r < rank) : (r += 8) {
+                    const a_vec: V8 = w1_f32[r..][0..8].*;
+                    var b_vec: V8 = undefined;
+                    inline for (0..8) |j| b_vec[j] = bf16ToF32(w2_row[r + j]);
+                    acc += a_vec * b_vec;
+                }
+                z += @reduce(.Add, acc);
+            }
+            const z_scaled = if (use_gumbel) z * inv_temp else z;
+            var rz = z_scaled;
+            if (use_gumbel) {
+                const so = sample_opt.?;
+                const u = @min(so.uniformFn.?(so.seed, sample_pos, uid), 1.0 - 0x1p-53);
+                const gumbel: f32 = @floatCast(-@log(-@log(@max(u, 1e-300))));
+                rz += gumbel;
+            }
+            scores[n] = z_scaled;
+            rank_scores[n] = rz;
+            ids_u32[n] = uid;
+            if (z_scaled > max_z) max_z = z_scaled;
+            n += 1;
+        }
+        if (n == 0) return 0;
+
+        var sum_exp: f64 = 0.0;
+        var exps: [topk_cands]f32 = undefined;
+        for (0..n) |i| {
+            const ev: f32 = @exp(scores[i] - max_z);
+            exps[i] = ev;
+            sum_exp += ev;
+        }
+        const inv_sum: f32 = @floatCast(1.0 / @max(sum_exp, 1e-30));
+
+        // Calibrate probability scale using DSpark's confidence head so weak drafter steps don't overestimate acceptance.
+        var c_head: f32 = 1.0;
+        if (d.conf_w) |cw| {
+            var dot = conf_base;
+            if (c.confidence_head_with_markov and has_markov and cw.len >= c.hidden + rank) {
+                var macc: V8 = @splat(0.0);
+                var r: usize = 0;
+                while (r < rank) : (r += 8) {
+                    const mv: V8 = w1_f32[r..][0..8].*;
+                    const wv: V8 = cw[c.hidden + r ..][0..8].*;
+                    macc += mv * wv;
+                }
+                dot += @reduce(.Add, macc);
+            }
+            c_head = @floatCast(1.0 / (1.0 + @exp(-@as(f64, dot))));
+        }
+
+        // Pick top `out_k` by `rank_scores` (exact greedy or keyed Gumbel ranking).
+        const take = @min(out_k, @min(n, out.len));
+        var used: [topk_cands]bool = @splat(false);
+        var top0_prob: f32 = 0.0;
+        for (0..take) |k_idx| {
+            var best_i: usize = 0;
+            var best_rz: f32 = -std.math.inf(f32);
+            var best_id: u32 = std.math.maxInt(u32);
+            for (0..n) |i| {
+                if (used[i]) continue;
+                if (rank_scores[i] > best_rz or (rank_scores[i] == best_rz and ids_u32[i] < best_id)) {
+                    best_rz = rank_scores[i];
+                    best_id = ids_u32[i];
+                    best_i = i;
+                }
+            }
+            used[best_i] = true;
+            const p = exps[best_i] * inv_sum;
+            if (k_idx == 0) top0_prob = p;
+            out[k_idx] = .{ .tok = ids_u32[best_i], .prob = p };
+        }
+        // Calibrate with DSpark's trained confidence head:
+        // Rank-0 uses exact c_head (matching trained P(accept top-1)), and remaining mass (1 - c_head)
+        // is distributed across sibling branches proportional to their softmax weights (sum <= 1.0!).
+        if (d.conf_w != null and take > 0) {
+            const c_clamped = std.math.clamp(c_head, 0.01, 0.99);
+            out[0].prob = c_clamped;
+            if (take > 1) {
+                const rem_sm = @max(@as(f32, 1.0) - top0_prob, 1e-4);
+                const rem_cal = @as(f32, 1.0) - c_clamped;
+                for (1..take) |k_idx| {
+                    out[k_idx].prob = rem_cal * (out[k_idx].prob / rem_sm);
+                }
+            }
+        }
+        return take;
+    }
+
+    /// Best-First Markov SpecTree + Optional Pass-2 Cached-KV Beam expansion (Tessera-inspired).
+    /// High-confidence tokens naturally form a pure linear chain (D=7); uncertain prose branches 2-3 ways
+    /// at depths 0-2 and optionally runs a 2nd contextual 5L pass on the #2 branch when top-1 confidence < threshold.
+    pub fn absorbAndProposeTree(
+        d: *Dspark,
+        queue: mtl.Queue,
+        k: *const kernels.Kernels,
+        exk: *const ek.Exlr8Kernels,
+        target_head: *const exm.Head,
+        slot: u32,
+        absorb_start_pos: u32,
+        absorb_row_off: u32,
+        absorb_path: []const u32,
+        anchor_tok: u32,
+        anchor_pos: u32,
+        budget_req: u32,
+        sample_opt: ?SampleOpts,
+    ) !u32 {
+        const c = &d.c;
+        if (slot >= d.slots.len) return 0;
+        const max_nodes: u32 = @min(budget_req, 7);
+        const eff_off: u32 = if (absorb_path.len > 0) d.compactTapsInPlace(absorb_row_off, absorb_path) else 0;
+        const absorb_rows: u32 = @intCast(absorb_path.len);
+        if (absorb_rows > 0 and eff_off + absorb_rows > d.max_absorb_rows) return error.BadDsparkAbsorb;
+        if (max_nodes == 0) {
+            if (absorb_rows > 0) try d.absorb(queue, k, exk, slot, absorb_start_pos, eff_off, absorb_rows);
+            d.clearHeld(slot);
+            return 0;
+        }
+
+        const depth: u32 = @min(c.block_size, max_block);
+        var p1_tokens: [max_block]u32 = undefined;
+        p1_tokens[0] = anchor_tok;
+        for (1..depth) |i| p1_tokens[i] = c.mask_token_id;
+
+        var total_ms = try d.runDraftGpuPass(queue, k, exk, target_head, slot, absorb_start_pos, eff_off, absorb_rows, p1_tokens[0..depth], anchor_pos);
+
+        // Snapshot Pass-1 top-128 candidates (~7 KiB) and confidence-head hidden dots (7 floats!)
+        var p1_cids: [max_block * topk_cands]i32 = undefined;
+        var p1_cvals: [max_block * topk_cands]f32 = undefined;
+        @memcpy(p1_cids[0 .. depth * topk_cands], d.cand_ids.slice(i32, @as(usize, depth) * topk_cands));
+        @memcpy(p1_cvals[0 .. depth * topk_cands], d.cand_vals.slice(f32, @as(usize, depth) * topk_cands));
+        var conf_base_p1: [max_block]f32 = @splat(0);
+        d.computeConfBases(depth, &conf_base_p1);
+
+        // Evaluate root (step 0) Markov children
+        var root_children: [4]StepChild = undefined;
+        const n_root = d.evalMarkovTopK(
+            anchor_tok,
+            p1_cids[0..topk_cands],
+            p1_cvals[0..topk_cands],
+            conf_base_p1[0],
+            @as(u64, anchor_pos) + 1,
+            sample_opt,
+            4,
+            &root_children,
+        );
+        if (n_root == 0) {
+            d.clearHeld(slot);
+            return 0;
+        }
+
+        // Optional Pass-2 Contextual Beam on #2 root candidate (opt-in via KIMI_BEAM_PASS2=1;
+        // 1-pass Markov SpecTree is faster by default on Dual M5 Ultra since Pass-1 + Markov already matches acceptance!)
+        const beam_enabled = if (std.c.getenv("KIMI_BEAM_PASS2")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        const beam_thresh_pct: u32 = blk: {
+            const raw = std.c.getenv("KIMI_BEAM_THRESH_PCT") orelse break :blk 68;
+            break :blk std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 68;
+        };
+        const beam_thresh: f32 = @as(f32, @floatFromInt(beam_thresh_pct)) / 100.0;
+        const p2_depth: u32 = @min(depth, 5);
+        var has_p2 = false;
+        var p2_cids: [max_block * topk_cands]i32 = undefined;
+        var p2_cvals: [max_block * topk_cands]f32 = undefined;
+        var conf_base_p2: [max_block]f32 = @splat(0);
+
+        if (beam_enabled and max_nodes >= 4 and p2_depth >= 3 and n_root >= 2 and
+            root_children[0].prob < beam_thresh and root_children[1].prob >= 0.14)
+        {
+            var p2_tokens: [max_block]u32 = undefined;
+            p2_tokens[0] = anchor_tok;
+            p2_tokens[1] = root_children[1].tok;
+            for (2..p2_depth) |i| p2_tokens[i] = c.mask_token_id;
+            total_ms += try d.runDraftGpuPass(queue, k, exk, target_head, slot, 0, 0, 0, p2_tokens[0..p2_depth], anchor_pos);
+            @memcpy(p2_cids[0 .. p2_depth * topk_cands], d.cand_ids.slice(i32, @as(usize, p2_depth) * topk_cands));
+            @memcpy(p2_cvals[0 .. p2_depth * topk_cands], d.cand_vals.slice(f32, @as(usize, p2_depth) * topk_cands));
+            d.computeConfBases(p2_depth, &conf_base_p2);
+            has_p2 = true;
+        }
+        d.last_propose_ms = total_ms;
+
+        // Best-First Markov SpecTree expansion (topological order: parent always emitted before child;
+        // highest cumulative reach probability first, so any prefix cut keeps the optimal subtree!).
+        const Frontier = struct {
+            tok: u32 = 0,
+            parent: i32 = -1,
+            depth: u32 = 0,
+            reach: f32 = 0,
+            branch: u8 = 0,
+            used: bool = false,
+        };
+        var front: [48]Frontier = @splat(.{});
+        var f_len: usize = 0;
+
+        for (0..n_root) |ci| {
+            if (f_len >= front.len) break;
+            // Only push alternative branches if they have meaningful probability (> 4%)
+            if (ci > 0 and root_children[ci].prob < 0.04) continue;
+            front[f_len] = .{
+                .tok = root_children[ci].tok,
+                .parent = -1,
+                .depth = 0,
+                .reach = root_children[ci].prob,
+                .branch = if (ci == 1 and has_p2) 1 else 0,
+                .used = false,
+            };
+            f_len += 1;
+        }
+
+        const sr = &d.slots[slot];
+        var out_len: u32 = 0;
+        while (out_len < max_nodes) {
+            var best_idx: ?usize = null;
+            var best_reach: f32 = -1.0;
+            for (0..f_len) |fi| {
+                if (front[fi].used) continue;
+                if (front[fi].reach > best_reach or
+                    (front[fi].reach == best_reach and best_idx != null and front[fi].depth < front[best_idx.?].depth))
+                {
+                    best_reach = front[fi].reach;
+                    best_idx = fi;
+                }
+            }
+            const bi = best_idx orelse break;
+            front[bi].used = true;
+            const node = front[bi];
+
+            const idx = out_len;
+            sr.tree_tokens[idx] = node.tok;
+            sr.tree_parents[idx] = node.parent;
+            sr.tree_reach[idx] = node.reach;
+            sr.held[idx] = node.tok;
+            sr.conf[idx] = node.reach;
+            out_len += 1;
+
+            if (out_len < max_nodes and node.depth + 1 < depth) {
+                const next_step = node.depth + 1;
+                const use_p2 = (node.branch == 1) and has_p2 and (next_step < p2_depth);
+                const cids_src = if (use_p2) p2_cids[next_step * topk_cands ..][0..topk_cands] else p1_cids[next_step * topk_cands ..][0..topk_cands];
+                const cvals_src = if (use_p2) p2_cvals[next_step * topk_cands ..][0..topk_cands] else p1_cvals[next_step * topk_cands ..][0..topk_cands];
+                const cb_val = if (use_p2) conf_base_p2[next_step] else conf_base_p1[next_step];
+
+                var ch: [3]StepChild = undefined;
+                const nch = d.evalMarkovTopK(
+                    node.tok,
+                    cids_src,
+                    cvals_src,
+                    cb_val,
+                    @as(u64, anchor_pos) + 1 + next_step,
+                    sample_opt,
+                    3,
+                    &ch,
+                );
+                for (0..nch) |ci| {
+                    if (f_len >= front.len) break;
+                    const child_reach = node.reach * ch[ci].prob;
+                    if (ci > 0 and child_reach < 0.03) continue;
+                    front[f_len] = .{
+                        .tok = ch[ci].tok,
+                        .parent = @intCast(idx),
+                        .depth = next_step,
+                        .reach = child_reach,
+                        .branch = node.branch,
+                        .used = false,
+                    };
+                    f_len += 1;
+                }
+            }
+        }
+        sr.held_len = out_len;
+        sr.tree_len = out_len;
+        return out_len;
     }
 };
 

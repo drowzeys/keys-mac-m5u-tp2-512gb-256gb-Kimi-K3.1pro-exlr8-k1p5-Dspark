@@ -11,7 +11,7 @@ const pr = tf.pair_rows;
 const cache_fit = @import("cache_fit.zig");
 const A = std.mem.Allocator;
 
-const gpu_rows: u32 = 512;
+const gpu_rows: u32 = 1024;
 const window: u32 = family.backend.window;
 const GiB: u64 = 1 << 30;
 
@@ -23,6 +23,8 @@ const CmdKind = enum(u32) {
     snap_save = 5,
     snap_restore = 6,
     snap_drop = 7,
+    run_tree = 8,
+    advance_tree = 9,
 };
 
 const Exlr8Snap = struct {
@@ -85,6 +87,7 @@ const SlotState = struct {
     pending_abs_pos: u32 = 0,
     pending_abs_row_off: u32 = 0,
     pending_abs_rows: u32 = 0,
+    pending_abs_path: [16]u32 = .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 },
 };
 
 // Measured 93-layer TP=2 (Mac A 512GB + Mac B 256GB, 4x TB5 MCDMA) forward latency by total rows (1..8 fast concurrent + int16 imad EXLR8 + templated shared_v + q4/q8_mma8 path).
@@ -92,12 +95,12 @@ const verify_window: u32 = 8;
 const tp2_window_costs = [_]lanes.config.Cost{
     .{ .width = 1, .ms = 51.7 },
     .{ .width = 2, .ms = 72.5 },
-    .{ .width = 3, .ms = 97.5 },
-    .{ .width = 4, .ms = 112.0 },
-    .{ .width = 5, .ms = 129.5 },
-    .{ .width = 6, .ms = 141.0 },
-    .{ .width = 7, .ms = 156.5 },
-    .{ .width = 8, .ms = 171.0 },
+    .{ .width = 3, .ms = 90.0 },
+    .{ .width = 4, .ms = 106.0 },
+    .{ .width = 5, .ms = 122.0 },
+    .{ .width = 6, .ms = 137.0 },
+    .{ .width = 7, .ms = 152.0 },
+    .{ .width = 8, .ms = 166.0 },
 };
 
 const Exlr8Metal = struct {
@@ -122,6 +125,7 @@ const Exlr8Metal = struct {
     next: u64 = 0,
     healthy: std.atomic.Value(bool) = .init(true),
     last_gpu_ms: f64 = 0,
+    use_tree: bool = true,
     snaps: std.AutoHashMapUnmanaged(u32, *Exlr8Snap) = .empty,
     next_snap_id: u32 = 1,
 
@@ -260,6 +264,7 @@ const Exlr8Metal = struct {
             .last = last,
             .resident = resident,
             .values = values,
+            .use_tree = (dspark_opt != null) and ((envU32("KIMI_TREE") orelse 1) != 0),
         };
         return m;
     }
@@ -311,6 +316,18 @@ const Exlr8Metal = struct {
         m.state.advance(slot, rows, commit, kept);
     }
 
+    fn sendAdvanceTree(m: *Exlr8Metal, slot: u32, start_pos: u32, rows: u32, path: []const u32) !void {
+        if (m.pair) |p| if (p.rank == 0) {
+            m.words.clearRetainingCapacity();
+            try m.words.appendSlice(m.a, &.{ slot, start_pos, rows, @intCast(path.len) });
+            try m.words.appendSlice(m.a, path);
+            try p.send(@intFromEnum(CmdKind.advance_tree), m.words.items);
+        };
+        try m.model.compactMla(m.queue, &m.exk, &m.state, slot, start_pos, path);
+        m.state.streams[slot].pos = start_pos;
+        m.state.advancePath(slot, rows, path);
+    }
+
     fn sendRun(m: *Exlr8Metal, segments: []const family.round.Segment, ids: []const u32) !void {
         if (m.pair) |p| if (p.rank == 0) {
             m.words.clearRetainingCapacity();
@@ -323,13 +340,24 @@ const Exlr8Metal = struct {
         try m.runLocal(segments, ids);
     }
 
+    fn sendRunTree(m: *Exlr8Metal, slot: u32, rows: u32, commit: bool, tree_base: u32, parents: []const i32, ids: []const u32) !void {
+        if (m.pair) |p| if (p.rank == 0) {
+            m.words.clearRetainingCapacity();
+            try m.words.appendSlice(m.a, &.{ slot, rows, @intFromBool(commit), tree_base });
+            for (parents) |par| try m.words.append(m.a, @bitCast(par));
+            try m.words.appendSlice(m.a, ids);
+            try p.send(@intFromEnum(CmdKind.run_tree), m.words.items);
+        };
+        try m.runLocalTree(slot, rows, commit, tree_base, parents, ids);
+    }
+
     fn flushPendingAbsorb(m: *Exlr8Metal) !void {
         const d = m.dspark orelse return;
         for (m.slots, 0..) |*slot, i| {
             if (slot.pending_abs_rows > 0) {
                 const rows = slot.pending_abs_rows;
                 slot.pending_abs_rows = 0;
-                try d.absorb(m.queue, &m.k, &m.exk, @intCast(i), slot.pending_abs_pos, slot.pending_abs_row_off, rows);
+                try d.absorbPath(m.queue, &m.k, &m.exk, @intCast(i), slot.pending_abs_pos, slot.pending_abs_row_off, slot.pending_abs_path[0..rows]);
             }
         }
     }
@@ -491,6 +519,36 @@ const Exlr8Metal = struct {
         m.last_gpu_ms = gpu_s * 1e3;
     }
 
+    fn runLocalTree(m: *Exlr8Metal, slot: u32, rows: u32, commit: bool, tree_base: u32, parents: []const i32, ids: []const u32) !void {
+        if (!m.healthy.load(.acquire)) return error.KimiEngineFailed;
+        for (ids) |id| if (id >= m.model.c.vocab) return error.KimiTokenOutOfRange;
+        try m.flushPendingAbsorb();
+        try m.scratch.load(&m.state, &.{.{ .slot = slot, .rows = rows, .commit = commit }}, ids);
+        const ph: ?family.exlr8_model.PairHooks = if (m.pair) |p| makePairHooks(p) else null;
+        const tap_opt: ?family.exlr8_model.TapOut = if (m.dspark) |d| d.tapOut() else null;
+        const gpu_s = m.model.runForwardTree(
+            m.queue,
+            &m.k,
+            &m.exk,
+            &m.scratch,
+            &m.exsc,
+            &m.state,
+            ph,
+            96,
+            tap_opt,
+            .{ .parents = parents, .tree_base = tree_base },
+        ) catch |err| {
+            m.healthy.store(false, .release);
+            return err;
+        };
+        if (m.pair) |p| if (p.failed()) {
+            std.log.err("kimi-exlr8 rank {d}: pair failed after tree rows={d} (broken={any}, gaveUp={d})", .{ p.rank, ids.len, p.broken.load(.acquire), p.gaveUp() });
+            m.healthy.store(false, .release);
+            return error.PairLinkFailed;
+        };
+        m.last_gpu_ms = gpu_s * 1e3;
+    }
+
     fn followLoop(m: *Exlr8Metal) !void {
         const p = m.pair orelse return;
         var cmd_words: std.ArrayList(u32) = .empty;
@@ -546,6 +604,30 @@ const Exlr8Metal = struct {
                     if (w.len != 1) return error.CommandOutOfStep;
                     if (m.snaps.fetchRemove(w[0])) |kv| kv.value.deinit(m.a);
                 },
+                .run_tree => {
+                    if (w.len < 4) return error.CommandOutOfStep;
+                    const slot = w[0];
+                    const rows = w[1];
+                    const commit = w[2] != 0;
+                    const tree_base = w[3];
+                    if (rows == 0 or rows > 16 or w.len != 4 + 2 * rows) return error.CommandOutOfStep;
+                    var parents: [16]i32 = undefined;
+                    for (0..rows) |r| parents[r] = @bitCast(w[4 + r]);
+                    const ids_slice = w[4 + rows ..][0..rows];
+                    try m.runLocalTree(slot, rows, commit, tree_base, parents[0..rows], ids_slice);
+                },
+                .advance_tree => {
+                    if (w.len < 4) return error.CommandOutOfStep;
+                    const slot = w[0];
+                    const start_pos = w[1];
+                    const rows = w[2];
+                    const path_len = w[3];
+                    if (path_len == 0 or path_len > 16 or w.len != 4 + path_len) return error.CommandOutOfStep;
+                    const path_slice = w[4..][0..path_len];
+                    try m.model.compactMla(m.queue, &m.exk, &m.state, slot, start_pos, path_slice);
+                    m.state.streams[slot].pos = start_pos;
+                    m.state.advancePath(slot, rows, path_slice);
+                },
             }
         }
     }
@@ -587,6 +669,7 @@ const Exlr8Metal = struct {
             .keep = keep,
             .draft = draft,
             .held = held,
+            .tree = treeFn,
             .probabilities = probabilities,
             .release = release,
         } };
@@ -721,6 +804,7 @@ const Exlr8Metal = struct {
             m.slots[slot].pending_abs_pos = @intCast(pos - 1);
             m.slots[slot].pending_abs_row_off = 0;
             m.slots[slot].pending_abs_rows = 1;
+            m.slots[slot].pending_abs_path[0] = 0;
         }
         const is_greedy = if (s.sampling) |sm| sm.temperature <= 0 else true;
         if (is_greedy) {
@@ -739,6 +823,68 @@ const Exlr8Metal = struct {
     fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) !void {
         const m = self(ptr);
         if (windows.len != out.len or windows.len > m.slots.len) return error.KimiWindow;
+
+        // Branching speculative tree path (single-stream Tree-KDA + Tree-MLA / Tree-DSA)
+        if (windows.len == 1 and windows[0].parents != null) {
+            const w = windows[0];
+            const o = out[0];
+            const parents = w.parents.?;
+            const n = w.rows();
+            if (n == 0 or n > window or parents.len != n or parents[0] != -1 or o.sampled.len != n or o.drafts.len != n - 1 or w.positions.len != n) return error.KimiWindow;
+            const slot = try m.find(w.stream);
+            const base_pos = m.state.streams[slot].pos;
+            var depths: [16]u32 = undefined;
+            depths[0] = 0;
+            if (w.positions[0] != @as(u64, base_pos) + 1) return error.KimiPosition;
+            for (1..n) |r| {
+                const par = parents[r];
+                if (par < 0 or par >= @as(i32, @intCast(r))) return error.KimiWindow;
+                depths[r] = depths[@intCast(par)] + 1;
+                if (w.positions[r] != @as(u64, base_pos) + depths[r] + 1) return error.KimiPosition;
+            }
+            var ids: [16]u32 = undefined;
+            ids[0] = w.pending;
+            if (w.held > 0) {
+                const d = m.dspark orelse return error.KimiNoDraftHead;
+                const hs = d.heldSlice(slot);
+                if (w.held > hs.len) return error.KimiWindow;
+                @memcpy(ids[1..][0..w.held], hs[0..w.held]);
+                @memcpy(o.drafts[0..w.held], hs[0..w.held]);
+            }
+            if (w.tokens.len > 0) {
+                @memcpy(ids[1 + w.held ..][0..w.tokens.len], w.tokens);
+                @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
+            }
+            m.slots[slot].start = base_pos;
+            m.slots[slot].first = 0;
+            m.slots[slot].verified = n;
+            try m.sendRunTree(slot, @intCast(n), false, base_pos, parents, ids[0..n]);
+
+            const vocab = m.model.c.vocab;
+            const all = m.scratch.logits.slice(u16, n * vocab);
+            const gpu_toks = m.scratch.tokens.slice(u32, n);
+            const words_n = (vocab + 31) / 32;
+            const is_greedy = if (w.stream.sampling) |sm| sm.temperature <= 0 else true;
+            for (o.sampled, 0..) |*sampled, r| {
+                const mask = if (w.masks.len >= (r + 1) * words_n) w.masks[r * words_n ..][0..words_n] else &.{};
+                if (is_greedy and mask.len == 0) {
+                    sampled.* = gpu_toks[r];
+                } else {
+                    sampled.* = try m.draw(w.stream, all[r * vocab ..][0..vocab], w.positions[r], mask);
+                }
+            }
+            // Provisionally advance root [0]; lanes.Engine always calls keep() right after for tree windows.
+            m.storeLast(slot, 0);
+            try m.sendAdvance(slot, base_pos, @intCast(n), false, 1);
+            if (m.dspark != null) {
+                m.slots[slot].pending_abs_pos = base_pos;
+                m.slots[slot].pending_abs_row_off = 0;
+                m.slots[slot].pending_abs_rows = 1;
+                m.slots[slot].pending_abs_path[0] = 0;
+            }
+            return;
+        }
+
         var segments: [8]family.round.Segment = undefined;
         var ids: [gpu_rows]u32 = undefined;
         var total: usize = 0;
@@ -789,6 +935,7 @@ const Exlr8Metal = struct {
                 m.slots[segment.slot].pending_abs_pos = m.slots[segment.slot].start;
                 m.slots[segment.slot].pending_abs_row_off = @intCast(m.slots[segment.slot].first);
                 m.slots[segment.slot].pending_abs_rows = @intCast(o.sampled.len);
+                for (0..o.sampled.len) |ri| m.slots[segment.slot].pending_abs_path[ri] = @intCast(ri);
             }
         }
     }
@@ -798,15 +945,27 @@ const Exlr8Metal = struct {
         if (windows.len != paths.len) return error.KimiWindow;
         for (windows, paths) |w, path| {
             const slot = try m.find(w.stream);
-            if (path.len == 0 or path.len > w.rows() or m.slots[slot].verified != w.rows()) return error.KimiWindow;
-            for (path, 0..) |p, i| if (p != i) return error.KimiTreeUnsupported;
+            if (path.len == 0 or path.len > w.rows() or path.len > 16 or m.slots[slot].verified != w.rows() or path[0] != 0) return error.KimiWindow;
+            for (1..path.len) |i| if (path[i] <= path[i - 1] or path[i] >= w.rows()) return error.KimiWindow;
         }
         for (windows, paths) |w, path| {
             const slot = try m.find(w.stream);
-            m.storeLast(slot, m.slots[slot].first + path.len - 1);
-            try m.sendAdvance(slot, m.slots[slot].start, @intCast(m.slots[slot].verified), false, @intCast(path.len));
+            m.storeLast(slot, m.slots[slot].first + path[path.len - 1]);
+            var noncontig = false;
+            for (path, 0..) |p, i| {
+                if (p != i) {
+                    noncontig = true;
+                    break;
+                }
+            }
+            if (noncontig) {
+                try m.sendAdvanceTree(slot, m.slots[slot].start, @intCast(m.slots[slot].verified), path);
+            } else {
+                try m.sendAdvance(slot, m.slots[slot].start, @intCast(m.slots[slot].verified), false, @intCast(path.len));
+            }
             if (m.dspark != null) {
                 m.slots[slot].pending_abs_rows = @intCast(path.len);
+                @memcpy(m.slots[slot].pending_abs_path[0..path.len], path);
             }
             m.slots[slot].verified = 0;
         }
@@ -823,16 +982,18 @@ const Exlr8Metal = struct {
             var abs_pos = m.slots[slot].pending_abs_pos;
             const abs_row_off = m.slots[slot].pending_abs_row_off;
             var abs_rows = m.slots[slot].pending_abs_rows;
+            var abs_path_buf: [16]u32 = m.slots[slot].pending_abs_path;
             if (r.rows) |kept_rows| {
                 if (abs_rows > 0) {
                     abs_pos = @intCast(r.start);
                     abs_rows = @intCast(kept_rows.len);
+                    @memcpy(abs_path_buf[0..kept_rows.len], kept_rows);
                 }
             }
             m.slots[slot].pending_abs_rows = 0;
 
             if (r.depth == 0) {
-                if (abs_rows > 0) try d.absorb(m.queue, &m.k, &m.exk, slot, abs_pos, abs_row_off, abs_rows);
+                if (abs_rows > 0) try d.absorbPath(m.queue, &m.k, &m.exk, slot, abs_pos, abs_row_off, abs_path_buf[0..abs_rows]);
                 d.clearHeld(slot);
                 continue;
             }
@@ -848,20 +1009,38 @@ const Exlr8Metal = struct {
             else
                 null;
             const prop_depth: u32 = @min(r.depth, d.c.block_size);
-            _ = try d.absorbAndPropose(
-                m.queue,
-                &m.k,
-                &m.exk,
-                &m.model.head.?,
-                slot,
-                abs_pos,
-                abs_row_off,
-                abs_rows,
-                anchor_tok,
-                anchor_pos,
-                prop_depth,
-                sample_opt,
-            );
+            if (m.use_tree) {
+                _ = try d.absorbAndProposeTree(
+                    m.queue,
+                    &m.k,
+                    &m.exk,
+                    &m.model.head.?,
+                    slot,
+                    abs_pos,
+                    abs_row_off,
+                    abs_path_buf[0..abs_rows],
+                    anchor_tok,
+                    anchor_pos,
+                    prop_depth,
+                    sample_opt,
+                );
+            } else {
+                const eff_off = if (abs_rows > 0) d.compactTapsInPlace(abs_row_off, abs_path_buf[0..abs_rows]) else 0;
+                _ = try d.absorbAndPropose(
+                    m.queue,
+                    &m.k,
+                    &m.exk,
+                    &m.model.head.?,
+                    slot,
+                    abs_pos,
+                    eff_off,
+                    abs_rows,
+                    anchor_tok,
+                    anchor_pos,
+                    prop_depth,
+                    sample_opt,
+                );
+            }
         }
     }
 
@@ -877,10 +1056,29 @@ const Exlr8Metal = struct {
         @memcpy(out, hs[0..out.len]);
     }
 
+    fn treeFn(ptr: *anyopaque, s: *lanes.Stream, gpa: std.mem.Allocator) anyerror!?lanes.stream.Held {
+        const m = self(ptr);
+        if (!m.use_tree) return null;
+        const d = m.dspark orelse return null;
+        const slot = m.find(s) catch return null;
+        const n = d.treeLen(slot);
+        if (n == 0) return null;
+        const toks = try gpa.dupe(u32, d.treeTokensSlice(slot));
+        errdefer gpa.free(toks);
+        const pars = try gpa.dupe(i32, d.treeParentsSlice(slot));
+        return .{ .count = n, .tokens = toks, .parents = pars };
+    }
+
     fn probabilities(ptr: *anyopaque, s: *lanes.Stream, out: []f64) !bool {
         const m = self(ptr);
         const d = m.dspark orelse return false;
         const slot = m.find(s) catch return false;
+        if (d.treeLen(slot) > 0) {
+            const reach = d.treeReachSlice(slot);
+            if (out.len > reach.len) return false;
+            for (out, reach[0..out.len]) |*p, r| p.* = @as(f64, r);
+            return true;
+        }
         const conf = d.confSlice(slot);
         if (out.len > conf.len) return false;
         var reach: f64 = 1.0;

@@ -52,6 +52,22 @@ pub const DsaIndexArgs = extern struct {
     head_scale: f32,
 };
 
+pub const KdaTreeMeta = extern struct {
+    kept_path: [16]u32,
+    parents: [16]i32,
+};
+
+pub const MlaCompactArgs = extern struct {
+    mla_cache: u64,
+    idx_cache: u64,
+    slot: u32,
+    slot_keys: u32,
+    base_pos: u32,
+    path_len: u32,
+    has_idx: u32,
+    path: [16]u32,
+};
+
 const row_blocks = [_]u32{ 1, 2, 4, 8 };
 
 fn rowBlock(rows: u32) usize {
@@ -128,6 +144,12 @@ pub const Exlr8Kernels = struct {
     route_topk_fast: mtl.Pipeline,
     router_plan_many: mtl.Pipeline,
     res_norm_tap: mtl.Pipeline,
+    kda_tree_qkv: mtl.Pipeline,
+    kda_tree_state: mtl.Pipeline,
+    kda_tree_out: mtl.Pipeline,
+    mla_attend_tree: mtl.Pipeline,
+    dsa_scores_tree: mtl.Pipeline,
+    mla_compact: mtl.Pipeline,
 
     pub fn init(device: mtl.Device, lib: mtl.Library) !Exlr8Kernels {
         var k: Exlr8Kernels = undefined;
@@ -187,6 +209,12 @@ pub const Exlr8Kernels = struct {
         k.route_topk_fast = try mtl.Pipeline.init(device, lib, "k3_route_topk_fast", false);
         k.router_plan_many = try mtl.Pipeline.init(device, lib, "k3_router_plan_many", false);
         k.res_norm_tap = try mtl.Pipeline.init(device, lib, "k3_res_norm_tap", false);
+        k.kda_tree_qkv = try mtl.Pipeline.init(device, lib, "k3_kda_tree_qkv", false);
+        k.kda_tree_state = try mtl.Pipeline.init(device, lib, "k3_kda_tree_state", false);
+        k.kda_tree_out = try mtl.Pipeline.init(device, lib, "k3_kda_tree_out", false);
+        k.mla_attend_tree = try mtl.Pipeline.init(device, lib, "k3_mla_attend_tree", false);
+        k.dsa_scores_tree = try mtl.Pipeline.init(device, lib, "k3_dsa_scores_tree", false);
+        k.mla_compact = try mtl.Pipeline.init(device, lib, "k3_mla_compact", false);
         for ([_]u32{ 1, 4 }, 0..) |rp, i| {
             var buf: [48]u8 = undefined;
             k.routed_down[i] = try mtl.Pipeline.init(device, lib, try std.fmt.bufPrint(&buf, "k3_exlr8_routed_down_r{d}", .{rp}), false);
@@ -261,6 +289,12 @@ pub const Exlr8Kernels = struct {
         k.route_topk_fast.deinit();
         k.router_plan_many.deinit();
         k.res_norm_tap.deinit();
+        k.kda_tree_qkv.deinit();
+        k.kda_tree_state.deinit();
+        k.kda_tree_out.deinit();
+        k.mla_attend_tree.deinit();
+        k.dsa_scores_tree.deinit();
+        k.mla_compact.deinit();
         for (&k.routed_down) |*p| p.deinit();
         for (&k.q8_rows_bf16) |*p| p.deinit();
         for (&k.q8_rows_f32) |*p| p.deinit();
@@ -362,7 +396,7 @@ pub const Exlr8Kernels = struct {
         e.setPipeline(k.routed_gu_r4);
         bind(e, .{ x_rot, gate_t, up_t, gate_su, gate_svh, up_su, up_svh, down_suh, slots, nslots, pairs, act_rot });
         e.setValue(a, 12);
-        e.dispatchGroups(mtl.Size.of(a.owned_halves, max_slots, 1), mtl.Size.of(256, 1, 1));
+        e.dispatchGroups(mtl.Size.of(a.owned_halves, max_slots, 1), mtl.Size.of(128, 1, 1));
     }
 
     pub fn routedDown(
@@ -380,7 +414,7 @@ pub const Exlr8Kernels = struct {
         e.setPipeline(k.routed_down[@intFromBool(many)]);
         bind(e, .{ act_rot, down_t, slots, nslots, z_out });
         e.setValue(a, 5);
-        e.dispatchGroups(mtl.Size.of(a.H / 128, max_slots, 1), mtl.Size.of(if (many) 256 else 128, 1, 1));
+        e.dispatchGroups(mtl.Size.of(a.H / 128, max_slots, 1), mtl.Size.of(128, 1, 1));
     }
 
     pub fn routedGuVerifyPart(
@@ -539,7 +573,7 @@ pub const Exlr8Kernels = struct {
         e.setPipeline(k.shared_gu_r4);
         bind(e, .{ x_rot, gate_t, up_t, gate_su, gate_svh, up_su, up_svh, down_suh, act_rot });
         e.setValue(a, 9);
-        e.dispatchGroups(mtl.Size.of(a.I / 128, (a.rows + 15) / 16, 1), mtl.Size.of(256, 1, 1));
+        e.dispatchGroups(mtl.Size.of(a.I / 128, (a.rows + 63) / 64, 1), mtl.Size.of(128, 1, 1));
     }
 
     pub fn sharedDownPart(k: *const Exlr8Kernels, e: mtl.ComputeEncoder, act_rot: Ref, down_t: Ref, part: Ref, a: Exlr8SharedArgs) void {
@@ -577,7 +611,7 @@ pub const Exlr8Kernels = struct {
         e.setPipeline(if (f32_out) k.shared_down_f32_r4 else k.shared_down_bf16_r4);
         bind(e, .{ act_rot, down_t, down_sv, signs_out, y });
         e.setValue(a, 5);
-        e.dispatchGroups(mtl.Size.of(a.H / 128, (a.rows + 15) / 16, 1), mtl.Size.of(256, 1, 1));
+        e.dispatchGroups(mtl.Size.of(a.H / 128, (a.rows + 63) / 64, 1), mtl.Size.of(128, 1, 1));
     }
 
     pub fn q8Quantize(k: *const Exlr8Kernels, e: mtl.ComputeEncoder, src: Ref, wq: Ref, ws: Ref, a: Q8QuantArgs) void {
@@ -946,5 +980,94 @@ pub const Exlr8Kernels = struct {
         e.setValue(a, 8);
         e.setValue([2]u32{ tap_idx, num_taps }, 9);
         e.dispatchGroups(mtl.Size.of(a.rows, 1, 1), mtl.Size.of(512, 1, 1));
+    }
+
+    /// 3-stage Zero-Spill COW Tree-KDA (with internal barriers for safe concurrent execution).
+    pub fn kdaTree(
+        k: *const Exlr8Kernels,
+        e: mtl.ComputeEncoder,
+        proj: Ref,
+        fgate: Ref,
+        braw: Ref,
+        g2: Ref,
+        y: Ref,
+        segs: Ref,
+        meta: Ref,
+        qn: Ref,
+        kn: Ref,
+        tv: Ref,
+        ta: Ref,
+        beta: Ref,
+        o_buf: Ref,
+        o_norm: Ref,
+        state: kernels.KdaState,
+        w: kernels.KdaWeights,
+        a: kernels.KdaArgs,
+        nseg: u32,
+        max_seg_rows: u32,
+    ) void {
+        e.setPipeline(k.kda_tree_qkv);
+        bind(e, .{ proj, fgate, braw, segs, meta, qn, kn, tv, ta, beta });
+        e.setValue(state, 10);
+        e.setValue(w, 11);
+        e.setValue(a, 12);
+        e.dispatchGroups(mtl.Size.of(a.heads, nseg, 1), mtl.Size.of(256, 1, 1));
+        e.barrier();
+
+        e.setPipeline(k.kda_tree_state);
+        bind(e, .{ qn, kn, tv, ta, beta, o_buf, segs, meta });
+        e.setValue(state, 8);
+        e.setValue(a, 9);
+        e.dispatchGroups(mtl.Size.of(a.heads, 16, nseg), mtl.Size.of(32, 1, 1));
+        e.barrier();
+
+        e.setPipeline(k.kda_tree_out);
+        bind(e, .{ o_buf, kn, ta, g2, o_norm, y, segs });
+        e.setValue(state, 7);
+        e.setValue(a, 8);
+        e.dispatchGroups(mtl.Size.of(a.heads, max_seg_rows, nseg), mtl.Size.of(32, 1, 1));
+    }
+
+    pub fn mlaAttendTree(
+        k: *const Exlr8Kernels,
+        e: mtl.ComputeEncoder,
+        q: Ref,
+        qlat: Ref,
+        mrows: Ref,
+        partial: Ref,
+        tree_mask: Ref,
+        tree_base: u32,
+        a: kernels.MlaArgs,
+    ) void {
+        e.setPipeline(k.mla_attend_tree);
+        bind(e, .{ q, qlat, mrows, partial, tree_mask });
+        e.setValue(tree_base, 5);
+        e.setValue(a, 6);
+        e.dispatchGroups(mtl.Size.of((a.heads + 7) / 8, kernels.mla_splits, a.rows), mtl.Size.of(256, 1, 1));
+    }
+
+    pub fn dsaScoresTree(
+        k: *const Exlr8Kernels,
+        e: mtl.ComputeEncoder,
+        q: Ref,
+        w: Ref,
+        mrows: Ref,
+        scores: Ref,
+        tree_mask: Ref,
+        tree_base: u32,
+        max_n: u32,
+        a: DsaIndexArgs,
+    ) void {
+        e.setPipeline(k.dsa_scores_tree);
+        bind(e, .{ q, w, mrows, scores, tree_mask });
+        e.setValue(tree_base, 5);
+        e.setValue(a, 6);
+        e.dispatchGroups(mtl.Size.of((max_n + 255) / 256, a.rows, 1), mtl.Size.of(128, 1, 1));
+    }
+
+    pub fn mlaCompact(k: *const Exlr8Kernels, e: mtl.ComputeEncoder, a: MlaCompactArgs) void {
+        e.setPipeline(k.mla_compact);
+        e.setValue(a, 0);
+        e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(256, 1, 1));
     }
 };

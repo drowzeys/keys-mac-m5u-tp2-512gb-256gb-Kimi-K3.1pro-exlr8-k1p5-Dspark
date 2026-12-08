@@ -289,6 +289,12 @@ pub const TapOut = struct {
     pipeline: mtl.Pipeline, // k3_dspark_tap_add
 };
 
+/// Optional speculative tree topology for Tree-KDA + Tree-MLA / Tree-DSA verification.
+pub const TreeOpts = struct {
+    parents: []const i32, // topological parent index per row (-1 for root)
+    tree_base: u32, // KV cache slot index of row 0 (rows write to tree_base + r)
+};
+
 /// Pair transport hooks (hybrid system-coherent spin for decode / MTLSharedEvent seam for prefill).
 pub const PairHooks = struct {
     ptr: *anyopaque,
@@ -325,6 +331,15 @@ pub const Exlr8Scratch = struct {
     idx_list: mtl.Buffer, // [R, 2048] u32
     idx_nkeys: mtl.Buffer, // [R] u32
     score_stride: u32,
+    // Tree-KDA + Tree-MLA scratch (<= 16 rows, ~1.3 MiB total)
+    tree_meta: mtl.Buffer,
+    tree_mask: mtl.Buffer,
+    tree_qn: mtl.Buffer,
+    tree_kn: mtl.Buffer,
+    tree_tv: mtl.Buffer,
+    tree_ta: mtl.Buffer,
+    tree_beta: mtl.Buffer,
+    tree_o: mtl.Buffer,
 
     pub fn init(device: mtl.Device, c: *const Config, rows_max: u32, owned_halves: u32, tp: u32, max_ctx: u32) !Exlr8Scratch {
         const opts = mtl.ResourceOptions.shared;
@@ -332,6 +347,8 @@ pub const Exlr8Scratch = struct {
         const P: usize = R * c.topk;
         const part_bytes = @max(@as(usize, 6 << 20), @as(usize, c.topk) * owned_halves * 8 * 128 * 4 + (4 << 20));
         const ss: usize = @max(@as(usize, max_ctx), 2048);
+        const kda_heads_local: usize = c.kda_heads / tp;
+        const kda_w: usize = kda_heads_local * c.kda_dim;
         return .{
             .x_rot_lat = try device.buffer(R * c.latent * 4, opts),
             .x_rot_sh = try device.buffer(R * c.hidden * 4, opts),
@@ -348,6 +365,14 @@ pub const Exlr8Scratch = struct {
             .idx_list = try device.buffer(R * 2048 * 4, opts),
             .idx_nkeys = try device.buffer(R * 4, opts),
             .score_stride = @intCast(ss),
+            .tree_meta = try device.buffer(16 * @sizeOf(ek.KdaTreeMeta), opts),
+            .tree_mask = try device.buffer(16 * @sizeOf(u32), opts),
+            .tree_qn = try device.buffer(16 * kda_w * 4, opts),
+            .tree_kn = try device.buffer(16 * kda_w * 4, opts),
+            .tree_tv = try device.buffer(16 * kda_w * 4, opts),
+            .tree_ta = try device.buffer(16 * kda_w * 4, opts),
+            .tree_beta = try device.buffer(16 * kda_heads_local * 4, opts),
+            .tree_o = try device.buffer(16 * kda_w * 4, opts),
         };
     }
 
@@ -365,12 +390,12 @@ pub const Exlr8Scratch = struct {
     }
 
     pub fn buffers(s: *const Exlr8Scratch, out: *std.ArrayList(mtl.Buffer), gpa: std.mem.Allocator) !void {
-        inline for (.{ s.x_rot_lat, s.x_rot_sh, s.act_rot, s.z_out, s.sh_act_rot, s.part, s.bias_sum, s.local_logits, s.idx_q, s.idx_k_raw, s.idx_w, s.idx_scores, s.idx_list, s.idx_nkeys }) |b|
+        inline for (.{ s.x_rot_lat, s.x_rot_sh, s.act_rot, s.z_out, s.sh_act_rot, s.part, s.bias_sum, s.local_logits, s.idx_q, s.idx_k_raw, s.idx_w, s.idx_scores, s.idx_list, s.idx_nkeys, s.tree_meta, s.tree_mask, s.tree_qn, s.tree_kn, s.tree_tv, s.tree_ta, s.tree_beta, s.tree_o }) |b|
             try out.append(gpa, b);
     }
 
     pub fn deinit(s: *Exlr8Scratch) void {
-        inline for (.{ s.x_rot_lat, s.x_rot_sh, s.act_rot, s.z_out, s.sh_act_rot, s.part, s.bias_sum, s.local_logits, s.idx_q, s.idx_k_raw, s.idx_w, s.idx_scores, s.idx_list, s.idx_nkeys }) |b| b.deinit();
+        inline for (.{ s.x_rot_lat, s.x_rot_sh, s.act_rot, s.z_out, s.sh_act_rot, s.part, s.bias_sum, s.local_logits, s.idx_q, s.idx_k_raw, s.idx_w, s.idx_scores, s.idx_list, s.idx_nkeys, s.tree_meta, s.tree_mask, s.tree_qn, s.tree_kn, s.tree_tv, s.tree_ta, s.tree_beta, s.tree_o }) |b| b.deinit();
     }
 };
 
@@ -878,11 +903,64 @@ pub const Model = struct {
         chunk_layers: u32,
         taps: ?TapOut,
     ) !f64 {
+        return m.runForwardTree(queue, k, exk, sc, exsc, st, pair, chunk_layers, taps, null);
+    }
+
+    pub fn runForwardTree(
+        m: *const Model,
+        queue: mtl.Queue,
+        k: *const kernels.Kernels,
+        exk: *const ek.Exlr8Kernels,
+        sc: *round.Scratch,
+        exsc: *const Exlr8Scratch,
+        st: *const State,
+        pair: ?PairHooks,
+        chunk_layers: u32,
+        taps: ?TapOut,
+        tree: ?TreeOpts,
+    ) !f64 {
         const c = &m.c;
         const H = c.hidden;
         if (c.dsa != null and !st.limits.dsa_sparse) for (sc.mrows.slice(kernels.MlaRow, sc.rows)) |r| try c.checkEnd(r.pos, 1);
         const h = m.head orelse return error.MissingHead;
         m.fillEmbed(sc);
+
+        // Prepare Tree-KDA metadata (if tree != null OR any segment has a non-contiguous kept_path to replay)
+        var any_noncontig = false;
+        var max_seg_rows: u32 = 0;
+        const ksegs = sc.kseg.slice(kernels.KdaSeg, sc.nseg);
+        for (ksegs) |seg| {
+            if (st.streams[seg.slot].noncontig_kept) any_noncontig = true;
+            max_seg_rows = @max(max_seg_rows, seg.rows);
+        }
+        const use_kda_tree = (tree != null) or (any_noncontig and max_seg_rows <= 16 and sc.nseg <= 16);
+        if (use_kda_tree) {
+            std.debug.assert(sc.nseg <= 16 and max_seg_rows <= 16);
+            const metas = exsc.tree_meta.slice(ek.KdaTreeMeta, sc.nseg);
+            for (ksegs, 0..) |seg, si| {
+                metas[si].kept_path = st.streams[seg.slot].kept_path;
+                if (tree) |tr| {
+                    std.debug.assert(sc.nseg == 1 and tr.parents.len == seg.rows);
+                    for (0..seg.rows) |r| metas[si].parents[r] = tr.parents[r];
+                } else {
+                    for (0..seg.rows) |r| metas[si].parents[r] = @as(i32, @intCast(r)) - 1;
+                }
+            }
+        }
+        if (tree) |tr| {
+            std.debug.assert(tr.parents.len == sc.rows and sc.rows <= 16);
+            const masks = exsc.tree_mask.slice(u32, sc.rows);
+            for (0..sc.rows) |r| {
+                var mask: u32 = @as(u32, 1) << @intCast(r);
+                var p: i32 = tr.parents[r];
+                while (p >= 0) {
+                    mask |= @as(u32, 1) << @intCast(p);
+                    p = tr.parents[@intCast(p)];
+                }
+                masks[r] = mask;
+            }
+        }
+
         const step: usize = if (chunk_layers == 0 or chunk_layers >= m.ready) m.ready else chunk_layers;
         var total_s: f64 = 0;
 
@@ -914,7 +992,7 @@ pub const Model = struct {
                         };
                     }
                 }
-                m.encodeLayerTap(&enc, k, exk, sc, exsc, st, pair, @intCast(li), &m.layers[li], conc, if (pre_tap) |pt| .{ .buf = pt.buf, .idx = pt.idx, .count = pt.count } else null) catch |err| {
+                m.encodeLayerTap(&enc, k, exk, sc, exsc, st, pair, @intCast(li), &m.layers[li], conc, if (pre_tap) |pt| .{ .buf = pt.buf, .idx = pt.idx, .count = pt.count } else null, use_kda_tree, max_seg_rows, tree) catch |err| {
                     enc.end();
                     return err;
                 };
@@ -998,6 +1076,57 @@ pub const Model = struct {
         return total_s;
     }
 
+    /// In-place sequential compaction of winning tree path into contiguous MLA KV + DSA index slots.
+    /// Runs in ~25 us total across all 23 MLA layers when `path` has any non-contiguous index (`path[i] != i`).
+    pub fn compactMla(
+        m: *const Model,
+        queue: mtl.Queue,
+        exk: *const ek.Exlr8Kernels,
+        st: *const State,
+        slot: u32,
+        base_pos: u32,
+        path: []const u32,
+    ) !void {
+        var needs = false;
+        for (path, 0..) |p, i| {
+            if (p != i) {
+                needs = true;
+                break;
+            }
+        }
+        if (!needs) return;
+        std.debug.assert(path.len <= 16);
+        var path_arr: [16]u32 = @splat(0);
+        @memcpy(path_arr[0..path.len], path);
+
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const cb = queue.commandBuffer();
+        const enc = cb.compute(.concurrent);
+        for (0..m.ready) |li| {
+            const i: u32 = @intCast(li);
+            if (m.c.kind(i) != .mla) continue;
+            const has_idx = st.limits.dsa_sparse and st.mla_idx[i] != null;
+            exk.mlaCompact(enc, .{
+                .mla_cache = st.mlaCache(i),
+                .idx_cache = if (has_idx) st.mlaIdxCache(i) else 0,
+                .slot = slot,
+                .slot_keys = st.limits.max_ctx,
+                .base_pos = base_pos,
+                .path_len = @intCast(path.len),
+                .has_idx = @intFromBool(has_idx),
+                .path = path_arr,
+            });
+        }
+        enc.end();
+        cb.commit();
+        cb.wait();
+        if (cb.failure()) |msg| {
+            std.log.err("kimi-exlr8 compactMla GPU failed: {s}", .{msg});
+            return error.KimiGpuFailed;
+        }
+    }
+
     /// Encode full forward pass (embed -> all loaded layers -> final norm + lm_head) into `e`.
     pub fn encodeForward(
         m: *const Model,
@@ -1069,7 +1198,7 @@ pub const Model = struct {
         w: *const Layer,
         conc: bool,
     ) !void {
-        return m.encodeLayerTap(e, k, exk, sc, exsc, st, pair, i, w, conc, null);
+        return m.encodeLayerTap(e, k, exk, sc, exsc, st, pair, i, w, conc, null, false, 0, null);
     }
 
     fn encodeLayerTap(
@@ -1085,6 +1214,9 @@ pub const Model = struct {
         w: *const Layer,
         conc: bool,
         pre_tap: ?PreTap,
+        use_kda_tree: bool,
+        max_seg_rows: u32,
+        tree: ?TreeOpts,
     ) !void {
         const c = &m.c;
         const H = c.hidden;
@@ -1140,7 +1272,7 @@ pub const Model = struct {
                     .dt_bias = a.dt_bias.gpuAddress(),
                     .o_norm = a.o_norm.gpuAddress(),
                 };
-                k.kdaRound(e.*, sc.ref("proj"), sc.ref("f"), sc.ref("braw"), sc.ref("g2"), sc.ref("y"), sc.ref("kseg"), sc.nseg, st.kdaState(i), kw, .{
+                const kda_args = kernels.KdaArgs{
                     .heads = heads_local,
                     .head0 = head0,
                     .proj_stride = 3 * W_local,
@@ -1149,7 +1281,33 @@ pub const Model = struct {
                     .log_rows = st.limits.log_rows,
                     .lower_bound = c.lower_bound,
                     .eps = c.eps,
-                });
+                };
+                if (use_kda_tree) {
+                    exk.kdaTree(
+                        e.*,
+                        sc.ref("proj"),
+                        sc.ref("f"),
+                        sc.ref("braw"),
+                        sc.ref("g2"),
+                        sc.ref("y"),
+                        sc.ref("kseg"),
+                        .{ .buf = exsc.tree_meta },
+                        .{ .buf = exsc.tree_qn },
+                        .{ .buf = exsc.tree_kn },
+                        .{ .buf = exsc.tree_tv },
+                        .{ .buf = exsc.tree_ta },
+                        .{ .buf = exsc.tree_beta },
+                        .{ .buf = exsc.tree_o },
+                        .{ .buf = a.o_norm },
+                        st.kdaState(i),
+                        kw,
+                        kda_args,
+                        sc.nseg,
+                        max_seg_rows,
+                    );
+                } else {
+                    k.kdaRound(e.*, sc.ref("proj"), sc.ref("f"), sc.ref("braw"), sc.ref("g2"), sc.ref("y"), sc.ref("kseg"), sc.nseg, st.kdaState(i), kw, kda_args);
+                }
                 if (conc) e.barrier();
                 if (pair) |p| {
                     matRows(k, exk, e.*, sc.ref("y"), a.o, p.part(), sc.ref("part"), true, W_local, H, sc.rows, W_local, H);
@@ -1194,7 +1352,8 @@ pub const Model = struct {
                 if (use_dsa) for (sc.mrows.slice(kernels.MlaRow, sc.rows)) |r| {
                     max_pos = @max(max_pos, r.pos);
                 };
-                const sparse_on = use_dsa and max_pos >= c.dsa.?.topk;
+                // For tree verify, only enable DSA sparse when tree_base >= topk so every row has >2048 finite ancestor keys.
+                const sparse_on = use_dsa and (if (tree) |tr| tr.tree_base >= c.dsa.?.topk else max_pos >= c.dsa.?.topk);
 
                 // Wave 1: qa, kva, g, idx_wk, (idx_wp if sparse) ALL read xin concurrently!
                 matRows(k, exk, e.*, xin, a.qa, sc.ref("qa"), sc.ref("part"), false, H, c.q_lora, sc.rows, H, c.q_lora);
@@ -1244,7 +1403,11 @@ pub const Model = struct {
                     k.mlaQlat(e.*, sc.ref("q"), .{ .buf = a.kvb }, sc.ref("qlat"), ma);
                 }
                 if (sparse_on) {
-                    exk.dsaScores(e.*, .{ .buf = exsc.idx_q }, .{ .buf = exsc.idx_w }, sc.ref("mrows"), .{ .buf = exsc.idx_scores }, max_pos + 1, da);
+                    if (tree) |tr| {
+                        exk.dsaScoresTree(e.*, .{ .buf = exsc.idx_q }, .{ .buf = exsc.idx_w }, sc.ref("mrows"), .{ .buf = exsc.idx_scores }, .{ .buf = exsc.tree_mask }, tr.tree_base, max_pos + 1, da);
+                    } else {
+                        exk.dsaScores(e.*, .{ .buf = exsc.idx_q }, .{ .buf = exsc.idx_w }, sc.ref("mrows"), .{ .buf = exsc.idx_scores }, max_pos + 1, da);
+                    }
                     if (conc) e.barrier();
                     exk.dsaTopk(e.*, .{ .buf = exsc.idx_scores }, sc.ref("mrows"), .{ .buf = exsc.idx_list }, .{ .buf = exsc.idx_nkeys }, da);
                     if (conc) e.barrier();
@@ -1253,7 +1416,11 @@ pub const Model = struct {
                     exk.mlaMergeSparse(e.*, sc.ref("partial"), .{ .buf = exsc.idx_nkeys }, sc.ref("olat"), ma);
                 } else {
                     if (conc) e.barrier();
-                    k.mlaAttend(e.*, sc.ref("q"), sc.ref("qlat"), sc.ref("mrows"), sc.ref("partial"), ma);
+                    if (tree) |tr| {
+                        exk.mlaAttendTree(e.*, sc.ref("q"), sc.ref("qlat"), sc.ref("mrows"), sc.ref("partial"), .{ .buf = exsc.tree_mask }, tr.tree_base, ma);
+                    } else {
+                        k.mlaAttend(e.*, sc.ref("q"), sc.ref("qlat"), sc.ref("mrows"), sc.ref("partial"), ma);
+                    }
                     if (conc) e.barrier();
                     k.mlaMerge(e.*, sc.ref("partial"), sc.ref("mrows"), sc.ref("olat"), ma);
                 }

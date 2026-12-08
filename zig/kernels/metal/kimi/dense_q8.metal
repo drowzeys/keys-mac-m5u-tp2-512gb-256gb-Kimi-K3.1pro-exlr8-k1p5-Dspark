@@ -3,6 +3,12 @@
 //   W_q: [N, ng, 2, 8] uint4 (16 int8s per uint4; 8 slice lanes read a 128-byte cache line!)
 //   W_s: [N, ng, 8]    half  (8 slice lanes read a contiguous 16-byte half8!)
 #include "kimi_common.h"
+#if __METAL_VERSION__ >= 400
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+using K3DenseTgBF = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>;
+#endif
 
 struct Q8RowsArgs {
   uint K, N, rows, x_stride, y_stride, w_stride;
@@ -199,11 +205,44 @@ kernel void k3_q8_slice_mma(device const bfloat* X [[buffer(0)]], device const u
                             uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                             uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup bfloat ws[2][64 * Q8_LD], xs[2][32 * Q8_LD];
-  const uint s = tg.x, n0 = tg.y * (glu ? 32u : 64u), r0 = tg.z * 32u, sn = sg / 2u, sr = sg % 2u;
+  const uint s = tg.x, n0 = tg.y * (glu ? 32u : 64u), r0 = tg.z * 32u;
+  const uint ng = a.K / 256u;
+  const uint width = glu ? 2u * a.N : a.N;
+#if __METAL_VERSION__ >= 400
+  (void)sg; (void)lane;
+  constexpr auto desc = matmul2d_descriptor(
+      32, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto acc = op.template get_destination_cooperative_tensor<K3DenseTgBF, K3DenseTgBF, float>();
+  #pragma unroll
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    if (acc.is_valid_element(i)) acc[i] = 0.0f;
+  }
+  k3_q8_stage(ws[0], xs[0], W0q, W0s, W1q, W1s, X, a, n0, r0, s, 0u, tid, glu);
+  for (uint g = 0u; g < ng; ++g) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (g + 1u < ng) k3_q8_stage(ws[(g + 1u) & 1u], xs[(g + 1u) & 1u], W0q, W0s, W1q, W1s, X, a, n0, r0, s, g + 1u, tid, glu);
+    K3DenseTgBF ta(xs[g & 1u], dextents<int32_t, 2>(32, 32), array<int32_t, 2>({1, int(Q8_LD)}));
+    K3DenseTgBF tb(ws[g & 1u], dextents<int32_t, 2>(32, 64), array<int32_t, 2>({1, int(Q8_LD)}));
+    op.run(ta, tb, acc);
+  }
+  #pragma unroll
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    if (acc.is_valid_element(i)) {
+      auto at = acc.get_multidimensional_index(i);
+      const uint wr = uint(at[0]), r = r0 + uint(at[1]);
+      if (r >= a.rows) continue;
+      const uint local_c = glu ? (wr < 32u ? n0 + wr : n0 + wr - 32u) : n0 + wr;
+      if (local_c >= a.N) continue;
+      const uint col = glu ? (wr < 32u ? local_c : a.N + local_c) : local_c;
+      P[(tg.x * a.rows + r) * width + col] = acc[i];
+    }
+  }
+#else
+  const uint sn = sg / 2u, sr = sg % 2u;
   simdgroup_float8x8 acc[4][2];
   for (int i = 0; i < 4; ++i)
     for (int j = 0; j < 2; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
-  const uint ng = a.K / 256u;
   k3_q8_stage(ws[0], xs[0], W0q, W0s, W1q, W1s, X, a, n0, r0, s, 0u, tid, glu);
   for (uint g = 0u; g < ng; ++g) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -217,7 +256,6 @@ kernel void k3_q8_slice_mma(device const bfloat* X [[buffer(0)]], device const u
     }
   }
   const uint2 at = k3_q8_frag_at(lane);
-  const uint width = glu ? 2u * a.N : a.N;
   for (int i = 0; i < 4; ++i)
     for (int j = 0; j < 2; ++j) {
       const uint wr = 32u * sn + 8u * i + at.x, r = r0 + 16u * sr + 8u * j + at.y;
@@ -227,6 +265,7 @@ kernel void k3_q8_slice_mma(device const bfloat* X [[buffer(0)]], device const u
       for (uint d = 0u; d < 2u; ++d)
         if (r + d < a.rows) P[(tg.x * a.rows + r + d) * width + col] = e[d];
     }
+#endif
 }
 
 #define K3_Q8_ROWS(T, NAME, RB) \
@@ -460,11 +499,44 @@ kernel void k3_q4_slice_mma(device const bfloat* X [[buffer(0)]], device const u
                             uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                             uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup bfloat ws[2][64 * Q8_LD], xs[2][32 * Q8_LD];
-  const uint s = tg.x, n0 = tg.y * (glu ? 32u : 64u), r0 = tg.z * 32u, sn = sg / 2u, sr = sg % 2u;
+  const uint s = tg.x, n0 = tg.y * (glu ? 32u : 64u), r0 = tg.z * 32u;
+  const uint ng = a.K / 256u;
+  const uint width = glu ? 2u * a.N : a.N;
+#if __METAL_VERSION__ >= 400
+  (void)sg; (void)lane;
+  constexpr auto desc = matmul2d_descriptor(
+      32, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto acc = op.template get_destination_cooperative_tensor<K3DenseTgBF, K3DenseTgBF, float>();
+  #pragma unroll
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    if (acc.is_valid_element(i)) acc[i] = 0.0f;
+  }
+  k3_q4_stage(ws[0], xs[0], W0q, W0s, W1q, W1s, X, a, n0, r0, s, 0u, tid, glu);
+  for (uint g = 0u; g < ng; ++g) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (g + 1u < ng) k3_q4_stage(ws[(g + 1u) & 1u], xs[(g + 1u) & 1u], W0q, W0s, W1q, W1s, X, a, n0, r0, s, g + 1u, tid, glu);
+    K3DenseTgBF ta(xs[g & 1u], dextents<int32_t, 2>(32, 32), array<int32_t, 2>({1, int(Q8_LD)}));
+    K3DenseTgBF tb(ws[g & 1u], dextents<int32_t, 2>(32, 64), array<int32_t, 2>({1, int(Q8_LD)}));
+    op.run(ta, tb, acc);
+  }
+  #pragma unroll
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    if (acc.is_valid_element(i)) {
+      auto at = acc.get_multidimensional_index(i);
+      const uint wr = uint(at[0]), r = r0 + uint(at[1]);
+      if (r >= a.rows) continue;
+      const uint local_c = glu ? (wr < 32u ? n0 + wr : n0 + wr - 32u) : n0 + wr;
+      if (local_c >= a.N) continue;
+      const uint col = glu ? (wr < 32u ? local_c : a.N + local_c) : local_c;
+      P[(tg.x * a.rows + r) * width + col] = acc[i];
+    }
+  }
+#else
+  const uint sn = sg / 2u, sr = sg % 2u;
   simdgroup_float8x8 acc[4][2];
   for (int i = 0; i < 4; ++i)
     for (int j = 0; j < 2; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
-  const uint ng = a.K / 256u;
   k3_q4_stage(ws[0], xs[0], W0q, W0s, W1q, W1s, X, a, n0, r0, s, 0u, tid, glu);
   for (uint g = 0u; g < ng; ++g) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -478,7 +550,6 @@ kernel void k3_q4_slice_mma(device const bfloat* X [[buffer(0)]], device const u
     }
   }
   const uint2 at = k3_q8_frag_at(lane);
-  const uint width = glu ? 2u * a.N : a.N;
   for (int i = 0; i < 4; ++i)
     for (int j = 0; j < 2; ++j) {
       const uint wr = 32u * sn + 8u * i + at.x, r = r0 + 16u * sr + 8u * j + at.y;
@@ -488,6 +559,7 @@ kernel void k3_q4_slice_mma(device const bfloat* X [[buffer(0)]], device const u
       for (uint d = 0u; d < 2u; ++d)
         if (r + d < a.rows) P[(tg.x * a.rows + r + d) * width + col] = e[d];
     }
+#endif
 }
 
 #define K3_Q4_ROWS(T, NAME, RB) \

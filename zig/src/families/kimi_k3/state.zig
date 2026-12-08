@@ -7,7 +7,12 @@ const kernels = @import("kernels.zig");
 pub const Limits = struct { slots: u32, log_rows: u32 = 16, max_ctx: u32 = 4096, dsa_sparse: bool = false };
 
 /// A stream's place: tokens committed, and rows of its last window to replay before its next rows.
-pub const Stream = struct { pos: u32 = 0, kept: u32 = 0 };
+pub const Stream = struct {
+    pos: u32 = 0,
+    kept: u32 = 0,
+    noncontig_kept: bool = false,
+    kept_path: [16]u32 = .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 },
+};
 
 const KdaArena = struct { S: mtl.Buffer, conv: mtl.Buffer, log_a: mtl.Buffer, log_k: mtl.Buffer, log_u: mtl.Buffer, log_x: mtl.Buffer };
 
@@ -91,6 +96,8 @@ pub const State = struct {
     /// After a round: a prompt chunk commits all its rows; a drafted window keeps its first `kept` rows.
     pub fn advance(s: *State, slot: u32, rows: u32, commit: bool, kept: u32) void {
         const st = &s.streams[slot];
+        for (0..16) |i| st.kept_path[i] = @intCast(i);
+        st.noncontig_kept = false;
         if (commit) {
             st.pos += rows;
             st.kept = 0;
@@ -99,6 +106,20 @@ pub const State = struct {
             st.pos += kept;
             st.kept = kept;
         }
+    }
+
+    /// After a tree verify round: keep a non-contiguous topological winning path (starting at root 0).
+    pub fn advancePath(s: *State, slot: u32, rows: u32, path: []const u32) void {
+        const st = &s.streams[slot];
+        std.debug.assert(path.len <= rows and path.len <= 16);
+        st.pos += @intCast(path.len);
+        st.kept = @intCast(path.len);
+        var noncontig = false;
+        for (path, 0..) |p, i| {
+            st.kept_path[i] = p;
+            if (p != i) noncontig = true;
+        }
+        st.noncontig_kept = noncontig;
     }
 
     /// Every cache buffer, for a residency set.

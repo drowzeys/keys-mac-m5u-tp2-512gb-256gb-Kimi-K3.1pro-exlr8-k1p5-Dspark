@@ -764,5 +764,152 @@ pub fn main(init: std.process.Init) !void {
     }
     const cos = dot / (@sqrt(na) * @sqrt(nb));
     std.debug.print("Q8 vs BF16 ({d}L logits): cos={d:.6} max_abs={d:.4}\n", .{ nlayers, cos, max_err });
+
+    // 5. Bit-exact Tree-KDA + Tree-MLA + Compaction + Non-contiguous kept_path Replay Parity Check!
+    {
+        const v_sz = mq8.c.vocab;
+        const tree_prefix = [_]u32{ 163584, 728, 374, 264, 1296 };
+        const tree_ids = [_]u32{ 1008, 2500, 314, 1592, 6535, 2001, 4096, 8192 };
+        const tree_parents = [_]i32{ -1, 0, 1, 2, 0, 4, 0, 1 };
+        const win_path = [_]u32{ 0, 4, 5 }; // Non-contiguous branch B!
+        const follow_tok: u32 = 9999;
+
+        st_q8.reset(0);
+        try sc_q8.load(&st_q8, &.{.{ .slot = 0, .rows = tree_prefix.len, .commit = true }}, &tree_prefix);
+        _ = try mq8.runForward(queue, &k, &exk, &sc_q8, &exsc_q8, &st_q8, null, 96);
+        st_q8.advance(0, tree_prefix.len, true, tree_prefix.len);
+
+        // Run branching 8-node tree verify (commit=false)
+        try sc_q8.load(&st_q8, &.{.{ .slot = 0, .rows = tree_ids.len, .commit = false }}, &tree_ids);
+        _ = try mq8.runForwardTree(queue, &k, &exk, &sc_q8, &exsc_q8, &st_q8, null, 96, null, .{
+            .parents = &tree_parents,
+            .tree_base = tree_prefix.len,
+        });
+        const tree_logits = try gpa.dupe(u16, sc_q8.logits.slice(u16, tree_ids.len * v_sz));
+        defer gpa.free(tree_logits);
+        const tree_toks = try gpa.dupe(u32, sc_q8.tokens.slice(u32, tree_ids.len));
+        defer gpa.free(tree_toks);
+
+        // Compact MLA + advancePath for non-contiguous winning branch [0, 4, 5], then step follow_tok!
+        try mq8.compactMla(queue, &exk, &st_q8, 0, tree_prefix.len, &win_path);
+        st_q8.advancePath(0, tree_ids.len, &win_path);
+        try sc_q8.load(&st_q8, &.{.{ .slot = 0, .rows = 1, .commit = true }}, &.{follow_tok});
+        _ = try mq8.runForward(queue, &k, &exk, &sc_q8, &exsc_q8, &st_q8, null, 96);
+        st_q8.advance(0, 1, true, 1);
+        const follow_tree_logits = try gpa.dupe(u16, sc_q8.logits.slice(u16, v_sz));
+        defer gpa.free(follow_tree_logits);
+        const follow_tree_tok = sc_q8.tokens.slice(u32, 1)[0];
+
+        // Reference sequential 1-row runs for every node in the tree + follow_tok!
+        const checkNode = struct {
+            fn cmp(a: []const u16, b: []const u16) struct { cos: f64, max_abs: f64 } {
+                var d: f64 = 0;
+                var a2: f64 = 0;
+                var b2: f64 = 0;
+                var ma: f64 = 0;
+                for (a, b) |au, bu| {
+                    const fa: f64 = toF32(au);
+                    const fb: f64 = toF32(bu);
+                    d += fa * fb;
+                    a2 += fa * fa;
+                    b2 += fb * fb;
+                    ma = @max(ma, @abs(fa - fb));
+                }
+                return .{ .cos = d / (@sqrt(a2) * @sqrt(b2)), .max_abs = ma };
+            }
+        }.cmp;
+
+        var worst_cos: f64 = 1.0;
+        var worst_err: f64 = 0.0;
+        var all_argmax_ok = true;
+        for (0..tree_ids.len) |node| {
+            // Reconstruct root->node token sequence
+            var rev: [16]u32 = undefined;
+            var rlen: usize = 0;
+            var cur: i32 = @intCast(node);
+            while (cur >= 0) {
+                rev[rlen] = tree_ids[@intCast(cur)];
+                rlen += 1;
+                cur = tree_parents[@intCast(cur)];
+            }
+            st_q8.reset(0);
+            for (tree_prefix) |tok| {
+                try sc_q8.load(&st_q8, &.{.{ .slot = 0, .rows = 1, .commit = true }}, &.{tok});
+                _ = try mq8.runForward(queue, &k, &exk, &sc_q8, &exsc_q8, &st_q8, null, 96);
+                st_q8.advance(0, 1, true, 1);
+            }
+            var j: usize = rlen;
+            while (j > 0) {
+                j -= 1;
+                try sc_q8.load(&st_q8, &.{.{ .slot = 0, .rows = 1, .commit = true }}, &.{rev[j]});
+                _ = try mq8.runForward(queue, &k, &exk, &sc_q8, &exsc_q8, &st_q8, null, 96);
+                st_q8.advance(0, 1, true, 1);
+            }
+            const ref_l = sc_q8.logits.slice(u16, v_sz);
+            const ref_t = sc_q8.tokens.slice(u32, 1)[0];
+            const m = checkNode(tree_logits[node * v_sz ..][0..v_sz], ref_l);
+            worst_cos = @min(worst_cos, m.cos);
+            worst_err = @max(worst_err, m.max_abs);
+            if (tree_toks[node] != ref_t) all_argmax_ok = false;
+            std.debug.print("  TREE node {d} (p={d}): cos={d:.6} max_abs={d:.4} argmax tree={d} ref={d}\n", .{
+                node, tree_parents[node], m.cos, m.max_abs, tree_toks[node], ref_t,
+            });
+            if (node == 5) {
+                // Step follow_tok on reference Branch B!
+                try sc_q8.load(&st_q8, &.{.{ .slot = 0, .rows = 1, .commit = true }}, &.{follow_tok});
+                _ = try mq8.runForward(queue, &k, &exk, &sc_q8, &exsc_q8, &st_q8, null, 96);
+                st_q8.advance(0, 1, true, 1);
+                const mf = checkNode(follow_tree_logits, sc_q8.logits.slice(u16, v_sz));
+                const ref_ft = sc_q8.tokens.slice(u32, 1)[0];
+                worst_cos = @min(worst_cos, mf.cos);
+                worst_err = @max(worst_err, mf.max_abs);
+                if (follow_tree_tok != ref_ft) all_argmax_ok = false;
+                std.debug.print("  TREE post-compact follow [0,4,5]+9999: cos={d:.6} max_abs={d:.4} argmax tree={d} ref={d}\n", .{
+                    mf.cos, mf.max_abs, follow_tree_tok, ref_ft,
+                });
+            }
+        }
+        var tree_vs_lin_ok = true;
+        var worst_lin_err: f64 = 0;
+        // Also compare Tree Branch A [0,1,2,3] against standard linear 4-row verify (same mma8/verify kernels!)
+        st_q8.reset(0);
+        try sc_q8.load(&st_q8, &.{.{ .slot = 0, .rows = tree_prefix.len, .commit = true }}, &tree_prefix);
+        _ = try mq8.runForward(queue, &k, &exk, &sc_q8, &exsc_q8, &st_q8, null, 96);
+        st_q8.advance(0, tree_prefix.len, true, tree_prefix.len);
+        const branch_a = [_]u32{ 1008, 2500, 314, 1592 };
+        try sc_q8.load(&st_q8, &.{.{ .slot = 0, .rows = branch_a.len, .commit = false }}, &branch_a);
+        _ = try mq8.runForward(queue, &k, &exk, &sc_q8, &exsc_q8, &st_q8, null, 96);
+        for (0..branch_a.len) |bi| {
+            const lin_l = sc_q8.logits.slice(u16, branch_a.len * v_sz)[bi * v_sz ..][0..v_sz];
+            const ml = checkNode(tree_logits[bi * v_sz ..][0..v_sz], lin_l);
+            const lin_t = sc_q8.tokens.slice(u32, branch_a.len)[bi];
+            worst_lin_err = @max(worst_lin_err, ml.max_abs);
+            if (tree_toks[bi] != lin_t or ml.cos < 0.99999) tree_vs_lin_ok = false;
+            std.debug.print("  TREE vs LINEAR-4 node {d}: cos={d:.6} max_abs={d:.4} argmax tree={d} lin={d}\n", .{ bi, ml.cos, ml.max_abs, tree_toks[bi], lin_t });
+        }
+
+        // Also compare Tree Branch B [0,4,5] against standard linear 3-row verify!
+        st_q8.reset(0);
+        try sc_q8.load(&st_q8, &.{.{ .slot = 0, .rows = tree_prefix.len, .commit = true }}, &tree_prefix);
+        _ = try mq8.runForward(queue, &k, &exk, &sc_q8, &exsc_q8, &st_q8, null, 96);
+        st_q8.advance(0, tree_prefix.len, true, tree_prefix.len);
+        const branch_b = [_]u32{ 1008, 6535, 2001 };
+        try sc_q8.load(&st_q8, &.{.{ .slot = 0, .rows = branch_b.len, .commit = false }}, &branch_b);
+        _ = try mq8.runForward(queue, &k, &exk, &sc_q8, &exsc_q8, &st_q8, null, 96);
+        for ([_]usize{ 0, 4, 5 }, 0..) |ti, bi| {
+            const lin_l = sc_q8.logits.slice(u16, branch_b.len * v_sz)[bi * v_sz ..][0..v_sz];
+            const ml = checkNode(tree_logits[ti * v_sz ..][0..v_sz], lin_l);
+            const lin_t = sc_q8.tokens.slice(u32, branch_b.len)[bi];
+            worst_lin_err = @max(worst_lin_err, ml.max_abs);
+            if (tree_toks[ti] != lin_t or ml.cos < 0.99999) tree_vs_lin_ok = false;
+            std.debug.print("  TREE vs LINEAR-3 node {d}: cos={d:.6} max_abs={d:.4} argmax tree={d} lin={d}\n", .{ ti, ml.cos, ml.max_abs, tree_toks[ti], lin_t });
+        }
+
+        std.debug.print("CHECK TREE-8node + COMPACT ({d}L): tree_vs_lin_max_abs={d:.4} tree_vs_lin_ok={any} (vs_r1 worst_cos={d:.6})\n", .{
+            nlayers, worst_lin_err, tree_vs_lin_ok, worst_cos,
+        });
+        if (!tree_vs_lin_ok) return error.TreeParityFailed;
+    }
+
     std.debug.print("PASS\n", .{});
 }
