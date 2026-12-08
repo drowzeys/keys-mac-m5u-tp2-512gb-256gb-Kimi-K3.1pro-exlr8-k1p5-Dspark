@@ -78,6 +78,8 @@ pub const Engine = struct {
     geo: Geo,
     stream: cuda.Stream,
     mods: [19]cuda.Module,
+    /// The verify's GPU tree round, made only under TF_QWEN35_GPU_ACCEPT=1; null accepts on the host.
+    round: ?@import("cuda_tree_round.zig").Round = null,
     kv8: bool, // attention caches as e4m3 rows with a scale each
     attention_all_rows: bool = false, // exact opt-in all-length BF16 rows for multi-row decode windows
     rope_table: u64 = 0, // YaRN's attention factor and 32 frequencies on the device (cuda_rope.zig); 0: plain rope
@@ -110,6 +112,7 @@ pub const Engine = struct {
     embed_bits: u8, // 4, 8, or 16 (bf16 rows: EXL3/ModelOpt/TFQ3)
     host_embed: ?cuda.HostBuffer = null, // BF16 rows in mapped host memory when selected or explicitly requested
     kit: ?*x3w.Kit = null, // EXL3 checkpoint kernels (g.exl3)
+    exlr8: ?*@import("cuda_exlr8.zig").Kit = null,
     tfq3: ?*tfq3w.Kit = null, // TFQ3 checkpoint kernels and shards (g.tfq3)
     tfq5: ?*tfq5w.Kit = null, // TFQ5 checkpoint kernels and shards (g.tfq5)
     head: Proj,
@@ -156,6 +159,9 @@ pub const Engine = struct {
     tokens: [most_verify]u32 = undefined, // kept rows' device draws
     penalties: @import("cuda_penalties.zig").Rows = .{}, // presence/frequency penalties
     graphs: std.AutoHashMapUnmanaged(u64, cuda.graph.Exec) = .empty, // captured forwards by Shape.key
+    lever7: @import("cuda_lever7.zig").Options = .{},
+    active_staged: ?cuda.copy_source.Buffer = null,
+    land_graphs: @import("cuda_land.zig").Graphs = .empty,
     taps: [8]u32 = undefined, // drafter's tapped layers (setTaps)
     n_taps: usize = 0,
     mtp_prompt: MtpPromptModule.State = .{},
@@ -178,12 +184,40 @@ pub const Engine = struct {
     pub fn init(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kv8: bool, fit: ?hosted.Fit, prompt_rows_limit: usize, loops: ?u32) !*Engine {
         return initStage(gpa, io, ctx, dir, kv8, fit, prompt_rows_limit, null, loops);
     }
+    /// `init` with --variant: the manifest an EXLR8 folder serves (null: the release default).
+    pub fn initVariant(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kv8: bool, fit: ?hosted.Fit, prompt_rows_limit: usize, loops: ?u32, variant: ?[]const u8) !*Engine {
+        return initFull(gpa, io, ctx, dir, kv8, fit, prompt_rows_limit, null, loops, variant);
+    }
     /// One engine, or with `span` a pipeline stage holding only its layers' weights and state (RFC #2005).
     pub fn initStage(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kv8: bool, fit: ?hosted.Fit, prompt_rows_limit: usize, span: ?stage_fwd.Span, loops: ?u32) !*Engine {
+        return initFull(gpa, io, ctx, dir, kv8, fit, prompt_rows_limit, span, loops, null);
+    }
+    fn initFull(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kv8: bool, fit: ?hosted.Fit, prompt_rows_limit: usize, span: ?stage_fwd.Span, loops: ?u32, variant: ?[]const u8) !*Engine {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
         const started = profile.now(io);
         var g = try stage_fwd.geometry(try Geometry.read(gpa, io, dir), span);
         if (loops) |n| g = try g.withLoops(n);
+        var ex_why: @import("qwen_exlr8").plan.Problem = .{};
+        const ex = @import("cuda_exlr8.zig").Reader.open(gpa, io, dir, variant, &ex_why) catch |err| {
+            std.log.err("{s}", .{ex_why.text()});
+            return err;
+        };
+        var ex_owned = false;
+        defer if (!ex_owned) if (ex) |r| r.deinit(io);
+        if (ex == null and variant != null) {
+            std.log.err("--variant picks a Kindling AI EXLR8 manifest, and this checkpoint has none: serve without it", .{});
+            return error.QwenExlr8Variant;
+        }
+        if (ex) |r| {
+            const release = r.plan.dims;
+            if (span != null or loops != null or g.moe() or g.hidden != release.hidden or g.intermediate != release.intermediate or g.layers != release.layers) return error.QwenExlr8Geometry;
+            if (fit) |f| if (f.explicit or f.prompt_int8) {
+                std.log.err("EXLR8 {s}: --embedding-residency and --prompt-precision int8 have no EXLR8 plan", .{r.plan.profile});
+                return error.QwenExlr8EmbeddingOrInt8Option;
+            };
+            g.exlr8 = true;
+            g.exlr8_variant = variant;
+        }
         const d = ctx.d;
         const e = try @import("cuda_prompt_int8.zig").Allocation(Engine).create(gpa);
         errdefer gpa.destroy(e);
@@ -198,6 +232,8 @@ pub const Engine = struct {
         e.mlp = null;
         e.taught = 0;
         e.kit = null;
+        e.exlr8 = null;
+        errdefer if (e.exlr8) |k| k.deinit(gpa);
         e.tfq3 = null;
         e.tfq5 = null;
         e.d = d;
@@ -207,6 +243,7 @@ pub const Engine = struct {
         e.verify_rows = most_verify;
         e.kv8 = kv8;
         e.attention_all_rows = try @import("cuda_attention.zig").allRows();
+        e.round = null; // the engine starts undefined; only the opt-in below makes a round
         e.rope_table = 0; // plain rope until cuda_rope.zig uploads a YaRN table (the engine starts undefined)
         e.rope_buf = null;
         e.window_rows = most_window;
@@ -217,6 +254,9 @@ pub const Engine = struct {
         e.scratch_rows = S.scratchRows(try S.rows(span != null), prompt_rows_limit); // refused before device memory
         errdefer if (e.scratch_buf) |*b| b.free();
         e.graphs = .empty;
+        e.land_graphs = .empty;
+        e.active_staged = null;
+        e.lever7 = try @import("cuda_lever7.zig").Options.load();
         try @import("cuda_rope_table.zig").set(e, g.rope); // a YaRN config's table, before any weight or forward
         errdefer @import("cuda_rope_table.zig").free(e);
         e.penalties = .{};
@@ -231,9 +271,13 @@ pub const Engine = struct {
         errdefer e.stream.deinit();
         if (span != null) e.boundary = try cuda.HostBuffer.alloc(d, stage_fwd.bytes(g.hidden, grid_rows));
         errdefer if (e.boundary) |*b| b.free();
-        var ck = try core.Checkpoint.openModel(gpa, io, dir);
+        var ck = if (ex != null) core.Checkpoint{ .gpa = gpa, .io = io } else try core.Checkpoint.openModel(gpa, io, dir);
         defer core.checkpoint.cache.close(&ck);
-        e.arena = try hosted.arena(e, io, ctx, &ck, fit);
+        e.arena = if (ex) |r| blk: {
+            e.host_embed = null;
+            e.embed_plan = null;
+            break :blk try DeviceBuffer.alloc(d, try r.arenaBound());
+        } else try hosted.arena(e, io, ctx, &ck, fit);
         errdefer hosted.release(e);
         try e.arena.fill8(0, null); // touched once now: the driver commits memory on first touch, slowly
         const kk = cuda.kernels;
@@ -244,6 +288,8 @@ pub const Engine = struct {
             e.mods[i] = try cuda.Module.load(d, img);
             loaded += 1;
         }
+        if (try @import("cuda_gpu_accept.zig").enabled()) e.round = try @import("cuda_tree_round.zig").Round.init(d);
+        errdefer if (e.round) |*r| r.deinit(); // a later failure frees the round's buffers and its module
         if (g.loop) |c| if (c.mhc) |m| {
             e.mhc = try @import("cuda_mhc.zig").Runtime.load(d, m);
         };
@@ -283,7 +329,11 @@ pub const Engine = struct {
         errdefer gpa.free(e.steps);
         e.layers = try gpa.alloc(Layer, g.layers);
         errdefer gpa.free(e.layers);
-        if (g.exl3 or g.tfq3 or g.tfq5) {
+        if (ex) |r| {
+            e.exlr8 = try @import("cuda_exlr8.zig").Kit.init(gpa, io, d, r);
+            ex_owned = true;
+            try @import("cuda_exlr8_weights.zig").load(e, r);
+        } else if (g.exl3 or g.tfq3 or g.tfq5) {
             try tfq5w.loadQuantized(e, gpa, io, d, dir, g, &ck, @intCast(10 * major + minor), S.passRows(e));
         } else {
             // each projection as stored, packed from here; freed before the server counts what streams can use
@@ -324,6 +374,7 @@ pub const Engine = struct {
     pub fn deinit(e: *Engine) void {
         recurrent.shutdown(e);
         @import("cuda_rope_table.zig").free(e);
+        if (e.exlr8) |k| k.deinit(e.gpa);
         if (e.kit) |k| k.deinit(e.gpa);
         if (e.g.tfq3) if (e.tfq3) |t| t.deinit(e.gpa);
         if (e.g.tfq5) if (e.tfq5) |t| t.deinit(e.gpa);
@@ -331,6 +382,8 @@ pub const Engine = struct {
         var it = e.graphs.valueIterator();
         while (it.next()) |x| x.deinit();
         e.graphs.deinit(e.gpa);
+        if (e.active_staged) |*b| b.free();
+        @import("cuda_land.zig").deinit(e);
         if (e.scratch_buf) |*b| b.free();
         e.scratch_buf = null;
         e.scratch_capacity = 0;
@@ -348,6 +401,7 @@ pub const Engine = struct {
         e.int8.deinit();
         if (e.mo) |*m| m.unload();
         e.mhc.deinit();
+        if (e.round) |*r| r.deinit();
         for (&e.mods) |*m| m.unload();
         e.stream.deinit();
         e.gpa.destroy(e);
@@ -475,7 +529,7 @@ pub const Engine = struct {
             @memcpy(std.mem.bytesAsSlice(i32, st[src_at..][0 .. total * 4]), im.src[p0..][0..total]);
             Round.stageImageTables(st, im, p0, total);
         }
-        try e.tables.uploadAsync(0, st[0..if (images != null) tables_len else src_at], e.stream.handle); // text: as before
+        try @import("cuda_tables_upload.zig").upload(e, st, total, parts.len, record, if (keep == .draws) total else 0, images != null);
         const taps_active = e.n_taps > 0 and (record or e.mtp_prompt.mode != .none);
         var shape = Shape.init(total, parts.len, record, taps_active, @intCast(Round.variant(slot_peak)));
         if (!record and taps_active) shape.tap_from = e.mtp_prompt.tapFrom(parts[0].cache.len, total);
@@ -510,16 +564,7 @@ pub const Engine = struct {
             .hidden => try e.stream.synchronize(), // mapped layer inputs are ready before the learner reads them
             .draws => |pk| {
                 const toks = e.tables.ptr + tokens_at;
-                var i: usize = 0; // runs of greedy rows argmaxed together, runs of sampled rows drawn together
-                while (i < pk.len) {
-                    const sampled = pk[i].rule != null;
-                    var n: usize = 1;
-                    while (i + n < pk.len and (pk[i + n].rule != null) == sampled) n += 1;
-                    if (sampled) {
-                        try e.draws.drawRows(e.stream, e.logits + i * g.vocab * 2, g.vocab, e.tables.ptr + rules_at + i * @sizeOf(cuda.sample.Rule), e.tables.ptr + meta_at + i * 4, toks + i * 4, n, e.picks);
-                    } else try e.argmax(i, n, toks);
-                    i += n;
-                }
+                try @import("cuda_land.zig").run(e, pk, total);
                 try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(e.host_logits.bytes.ptr, toks, total * 4, e.stream.handle), "cuMemcpyDtoHAsync");
                 try e.stream.synchronize();
                 @memcpy(e.tokens[0..total], e.host_logits.slice(u32)[0..total]);

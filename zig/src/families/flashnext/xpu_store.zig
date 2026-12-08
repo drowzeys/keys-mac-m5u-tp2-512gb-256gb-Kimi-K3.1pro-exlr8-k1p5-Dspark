@@ -152,6 +152,8 @@ pub const Kernels = struct {
     gdn_front: ze.H,
     gdn_rows: ze.H,
     gdn_norm: ze.H,
+    gdn_step_1_exact: ze.H,
+    gdn_step_mr_exact: ze.H,
     attn_prep: ze.H,
     qsa_pool: ze.H,
     qsa_scores: ze.H,
@@ -185,12 +187,16 @@ pub const Dev = struct {
     k: Kernels,
     staging: []u8 = &.{},
     staging_used: usize = 0,
+    snap_staging: []u8 = &.{},
+    snap_staging_used: usize = 0,
     allocated: usize = 0,
 
     pub fn initFromGpu(g: ze.Gpu, model: geometry.Shape) !Dev {
         var d: Dev = .{ .model = model, .g = g, .list = null, .k = undefined };
         d.list = try d.g.immediate(0, 0);
-        const m = try d.g.module(if (model.fp8) &kbin.flashnext_fp8 else &kbin.flashnext);
+        const m = try d.g.module(if (model.fp8) &kbin.flashnext_fp8 else if (model.layers == 40) &kbin.flashnext35 else &kbin.flashnext);
+        const mg = try d.g.module(if (model.layers == 40) &kbin.flashnext35_gdnexact else &kbin.flashnext_gdnexact);
+        const gdn_wg: u32 = if (model.layers == 40) 512 else 768;
         d.k = .{
             .embed_q4 = try d.loadK(m, "fn_embed_q4", 256),
             .embed_bf16 = try d.loadK(m, "fn_embed_bf16", 256),
@@ -214,6 +220,8 @@ pub const Dev = struct {
             .gdn_front = try d.loadK(m, "fn_gdn_front", 256),
             .gdn_rows = try d.loadK(m, "fn_gdn_rows", 16),
             .gdn_norm = try d.loadK(m, "fn_gdn_norm", 128),
+            .gdn_step_1_exact = try d.loadK(mg, "fn_gdn_step_1_exact", gdn_wg),
+            .gdn_step_mr_exact = try d.loadK(mg, "fn_gdn_step_mr_exact", gdn_wg),
             .attn_prep = try d.loadK(m, "fn_attn_prep", 256),
             .qsa_pool = try d.loadK(m, "fn_qsa_pool", 128),
             .qsa_scores = try d.loadK(m, "fn_qsa_scores", 256),
@@ -338,6 +346,15 @@ pub const Dev = struct {
         try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, dst, src, bytes, null, 0, null));
     }
 
+    pub fn deinit(d: *Dev) void {
+        if (d.snap_staging.len > 0) {
+            d.sync() catch {};
+            d.g.free(d.snap_staging.ptr);
+            d.snap_staging = &.{};
+            d.snap_staging_used = 0;
+        }
+    }
+
     pub fn launch(d: *Dev, k: ze.H, groups: ze.GroupCount, args: anytype) !void {
         inline for (args, 0..) |v, i| try d.g.arg(k, @intCast(i), v);
         try ze.check(d.g.api.zeCommandListAppendLaunchKernel(d.list, k, &groups, null, 0, null));
@@ -429,7 +446,7 @@ pub const Store = struct {
             }
             means[i] = sum / @as(f64, @floatFromInt(values.len));
         }
-        self.norm_offset = if (model.fp8) try norms.offset(40, means[0..40].*) else try norms.offset(layers_n, means);
+        self.norm_offset = if (model.layers == 40) try norms.offset(40, means[0..40].*) else try norms.offset(layers_n, means);
     }
 
     pub fn normScale(self: *const Store, gpa: std.mem.Allocator, t: Tensor) ![]f32 {

@@ -14,6 +14,10 @@ const Lane = struct {
     tree_first: ?u32 = null, // the first token of the grown tree read back this round, until a verify carries it
     offered: u32 = 0, // the grown tree's nodes the last verify carried, told to the drafter with its kept rows
     stepped: ?u64 = null, // a prompt pass going a step at a time: the prompt rows the drafter has been given
+    owed_from: u64 = 0, // the first kept row the drafter has not absorbed (owed_n of them, depth-0 rounds')
+    owed_n: u32 = 0,
+    owed_follow: [dr.owed_max]u32 = undefined, // the token after each owed row, as its round gave it
+    prompt_from: ?u64 = null, // a lazy drafter's prompt chunks from here wait in the target, absorbed at the last
     warmed_last: bool = false, // true when prefill take() already absorbed prompt_len - 1
 };
 
@@ -54,7 +58,7 @@ pub const Drafted = struct {
     const legacy_vtable: be.Backend.VTable = .{ .prefill = prefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .held = held, .probabilities = probabilities, .tree = tree, .release = release };
     pub fn backend(x: *Drafted) be.Backend {
         const planned = if (x.drafter.proposal_head) |service| service.mode != .legacy and x.drafter.vtable.hold_planned != null and x.drafter.vtable.clear_proposals != null else false;
-        return .{ .proposal_head = x.drafter.proposal_head, .ptr = x, .round_observer = x.target.round_observer, .first_before_draft = x.target.first_before_draft, .keep_full_lone = x.target.keep_full_lone, .penalties = x.target.penalties, .chunk_invariant = x.target.chunk_invariant, .warm_images = x.target.warm_images, .vtable = vtableFor(planned, x.target.vtable.prefill_step != null and x.target.vtable.reports_fill and x.target.vtable.features != null, x.target.vtable.cancel_prefill != null, x.first_rows, x.target.vtable.first_masked != null) };
+        return .{ .proposal_head = x.drafter.proposal_head, .ptr = x, .round_observer = x.target.round_observer, .first_before_draft = x.target.first_before_draft or x.drafter.lazy, .keep_full_lone = x.target.keep_full_lone, .penalties = x.target.penalties, .chunk_invariant = x.target.chunk_invariant, .warm_images = x.target.warm_images, .vtable = vtableFor(planned, x.target.vtable.prefill_step != null and x.target.vtable.reports_fill and x.target.vtable.features != null, x.target.vtable.cancel_prefill != null, x.first_rows, x.target.vtable.first_masked != null) };
     }
 
     /// One target shape's vtable; first_masked only where the target has one (null stays null: no false grammar offer).
@@ -106,10 +110,12 @@ pub const Drafted = struct {
         m.draft_prior = d.prior;
         m.plain_guard = d.plain_guard;
         m.draft_streams = d.batched;
+        m.shared_heads = target.shared_heads and d.shared_heads;
         m.draft_probabilities = false;
         m.head_trees = d.trees;
         m.copy_first = d.copy_first;
         m.hold_costs = d.hold_costs;
+        m.absorb_ms = if (d.lazy_rows > 0) d.absorb_ms else 0;
         if (d.chances and x.drafter.vtable.chances != null) {
             // a chain's drafts priced by the drafter's own chances; the next hold as deep as the grant and its slack
             m.draft_probabilities = d.confidence_floor == null;
@@ -129,6 +135,7 @@ pub const Drafted = struct {
         if (d.copy_match > 0) m.copy_match = d.copy_match;
         if (d.window_costs.len > 0) m.window_costs = d.window_costs;
         if (d.lane_costs.len > 0) m.lane_costs = d.lane_costs;
+        if (d.shared_costs.len > 0) m.shared_costs = d.shared_costs;
         return m;
     }
 
@@ -150,6 +157,24 @@ pub const Drafted = struct {
         return @ptrCast(@alignCast(ptr));
     }
 
+    /// A reply of one token is the first token alone: no draft reads its prompt, so nothing is absorbed.
+    fn drafting(s: *const Stream) bool {
+        return s.max_new > 1;
+    }
+
+    /// Where the target's prompt pass started: the restore, or below it where the pass re-ran the kept rows.
+    fn passFrom(s: *const Stream) u32 {
+        return s.rebuilt orelse s.cached;
+    }
+
+    /// A fresh_only drafter's slot holds no restored row: unless the pass re-ran its reach, holds are fillers.
+    fn restored(x: *const Drafted, s: *const Stream) bool {
+        const from = passFrom(s);
+        if (!x.drafter.fresh_only or from == 0) return false;
+        const reach = x.drafter.facts().prompt_reach; // 0: unbounded
+        return reach == 0 or from > (s.prompt().len -| 1) -| reach;
+    }
+
     /// The target's prompt pass, then the drafter absorbs its rows but the last; a later failure releases both.
     fn prefill(ptr: *anyopaque, s: *Stream) anyerror!void {
         const x = self(ptr);
@@ -167,11 +192,16 @@ pub const Drafted = struct {
         try x.drafter.open(s);
         x.lanes.putAssumeCapacity(s, .{});
         const ids = s.prompt();
-        const from: usize = s.cached;
-        if (ids.len < from + 2) return;
-        const n: u32 = @intCast(ids.len - 1 - from);
-        const f = try x.target.features(s, x.drafter.taps(), from, n);
-        try x.drafter.absorb(&.{.{ .stream = s, .features = f, .start = from, .follow = ids[from + 1 ..] }});
+        const from: usize = passFrom(s);
+        if (ids.len < from + 2 or !drafting(s) or x.restored(s)) return;
+        try x.absorbPrompt(s, from, ids.len - 1);
+    }
+
+    /// Prompt rows [from, to) but the last, cut to those the drafter's reach reads: before the first token is out.
+    fn absorbPrompt(x: *Drafted, s: *Stream, kept: u64, to: u64) !void {
+        const reach = x.drafter.facts().prompt_reach;
+        const from = if (reach > 0) @max(kept, (s.prompt().len - 1) -| reach) else kept;
+        if (to > from) try take(x, s, try x.target.features(s, x.drafter.taps(), from, @intCast(to - from)), from);
     }
 
     /// A step of the target's prompt pass, then the drafter absorbs its rows (as `take`); it opens at the first step.
@@ -187,11 +217,27 @@ pub const Drafted = struct {
             x.lanes.putAssumeCapacity(s, .{});
         }
         const lane = x.lanes.getPtr(s).?;
-        const from = lane.stepped orelse s.cached; // a resumed pass starts at its kept state
-        const to: u64 = if (done) s.prompt().len else s.fill_at.load(.monotonic);
+        const from = lane.stepped orelse passFrom(s); // a resumed pass starts at its kept state, or re-runs it
+        const to: u64 = if (done) s.prompt().len else if (s.fed > 0) s.fed else s.fill_at.load(.monotonic);
         lane.stepped = if (done) null else to;
-        if (to > from) try take(x, s, try x.target.features(s, x.drafter.taps(), from, @intCast(to - from)), from);
+        if (!drafting(s) or x.restored(s)) return done;
+        if (to > from and !done and x.waits(s, from)) {
+            if (lane.prompt_from == null) lane.prompt_from = from; // absorbed with the last chunk's rows
+        } else if (to > from) {
+            const kept = lane.prompt_from orelse from;
+            lane.prompt_from = null;
+            try x.absorbPrompt(s, kept, to);
+        }
         return done;
+    }
+
+    /// A lazy drafter's earlier chunk rows wait for the last chunk's where the target holds them (prompt_held).
+    fn waits(x: *Drafted, s: *Stream, from: u64) bool {
+        const d = x.drafter.facts();
+        if (d.lazy_rows == 0) return false;
+        const query = x.target.vtable.prompt_held orelse return false;
+        const kept = query(x.target.ptr, s) orelse return false;
+        return d.prompt_reach > 0 and kept <= @max(from, (s.prompt().len - 1) -| d.prompt_reach);
     }
 
     /// A prompt chunk's rows (including the final prompt row when the drafter sets prefill_warm_last_row).
@@ -200,7 +246,7 @@ pub const Drafted = struct {
         const ids = s.prompt();
         const warm_last = x.drafter.facts().prefill_warm_last_row;
         const limit: u64 = if (warm_last) ids.len else ids.len - 1;
-        if (start >= limit) return;
+        if (start >= limit or !drafting(s)) return;
         var rows = f;
         rows.rows = @intCast(@min(@as(u64, f.rows), limit - start));
         const follow_start: usize = @min(@as(usize, @intCast(start + 1)), ids.len);
@@ -301,16 +347,33 @@ pub const Drafted = struct {
         x.absorbs.clearRetainingCapacity();
         x.holds.clearRetainingCapacity();
         try x.firsts.resize(x.gpa, requests.len);
+        const d = x.drafter.facts();
+        const lazy = @min(d.lazy_rows, dr.owed_max);
         var warmed_first = false;
         for (requests, x.firsts.items) |r, *tok| {
-            if (r.lanes != null and !x.drafter.facts().trees) return error.TreesNotBuilt;
+            if (r.lanes != null and !d.trees) return error.TreesNotBuilt;
             const lane = x.lanes.getPtr(r.stream) orelse return error.NotDrafting;
             lane.filler = 0; // a new request supersedes fillers a copy round left unused
+            if (x.restored(r.stream)) { // no absorb or hold: fillers until a rebuilt state; the first token still read
+                if (r.rows == null) tok.* = try x.firstToken(r);
+                lane.filler = r.depth;
+                continue;
+            }
             var pending: u32 = undefined;
             if (r.rows) |rows| {
                 // a tree's kept path names the window's rows out of order: the features of all up to its last
                 var prefix = true;
                 for (rows, 0..) |row, i| prefix = prefix and row == i;
+                const next = lane.owed_from + lane.owed_n == r.start; // owed rows end where this verify began
+                const defer_ = prefix and r.depth == 0 and lane.offered == 0 and lane.owed_n + rows.len <= lazy and (lane.owed_n == 0 or next);
+                if (lane.owed_n > 0 and !defer_) try x.payDebt(r.stream, lane, next);
+                if (defer_) { // absorbed before the stream's next hold, with the rows of that round
+                    if (lane.owed_n == 0) lane.owed_from = r.start;
+                    @memcpy(lane.owed_follow[lane.owed_n..][0..rows.len], r.follow[0..rows.len]);
+                    lane.owed_n += @intCast(rows.len);
+                    lane.rows = true;
+                    continue;
+                }
                 const n: u32 = @intCast(if (prefix) rows.len else rows[rows.len - 1] + 1);
                 const f = try x.target.features(r.stream, x.drafter.taps(), r.start, n);
                 try x.absorbs.append(x.gpa, .{ .stream = r.stream, .features = f, .start = r.start, .follow = r.follow[0..rows.len], .rows = if (prefix) null else rows, .prompt = false, .propose = r.depth > 0, .offered = lane.offered });
@@ -318,17 +381,19 @@ pub const Drafted = struct {
                 pending = r.follow[rows.len - 1];
                 lane.rows = true;
             } else {
-                const feed = r.first orelse return error.NoFirstToken;
-                tok.* = switch (feed) {
-                    .handle => |h| try x.target.read(h),
-                    .value => |v| v,
-                };
+                if (lane.owed_n > 0) try x.payDebt(r.stream, lane, true);
+                tok.* = try x.firstToken(r);
                 pending = tok.*;
                 const last = r.stream.prompt_len - 1;
                 if (lane.warmed_last) {
                     lane.warmed_last = false;
                     lane.rows = true;
                     warmed_first = true;
+                } else if (r.stream.cached <= last and r.depth == 0 and lazy > 0) {
+                    lane.owed_from = last;
+                    lane.owed_follow[0] = tok.*;
+                    lane.owed_n = 1;
+                    lane.rows = true;
                 } else if (r.stream.cached <= last) {
                     const f = try x.target.features(r.stream, x.drafter.taps(), last, 1);
                     try x.absorbs.append(x.gpa, .{ .stream = r.stream, .features = f, .start = last, .follow = @as(*const [1]u32, tok), .propose = r.depth > 0 });
@@ -353,6 +418,23 @@ pub const Drafted = struct {
         }
         if (x.absorbs.items.len > 0) try x.drafter.absorb(x.absorbs.items);
         if (x.holds.items.len > 0) try x.drafter.hold(x.holds.items);
+    }
+
+    /// A request's prompt-last token: read back from the target, or the value it was given.
+    fn firstToken(x: *Drafted, r: be.DraftRequest) !u32 {
+        const feed = r.first orelse return error.NoFirstToken;
+        return switch (feed) {
+            .handle => |h| try x.target.read(h),
+            .value => |v| v,
+        };
+    }
+
+    /// The owed rows, oldest first, ahead of this round's: one view of the target's features (at most owed_max rows).
+    fn payDebt(x: *Drafted, s: *Stream, lane: *Lane, contiguous: bool) !void {
+        if (!contiguous) return error.OwedRowsNotContiguous;
+        const f = try x.target.features(s, x.drafter.taps(), lane.owed_from, lane.owed_n);
+        try x.absorbs.append(x.gpa, .{ .stream = s, .features = f, .start = lane.owed_from, .follow = lane.owed_follow[0..lane.owed_n], .prompt = false, .propose = true });
+        lane.owed_n = 0; // the slice above stays valid: no other request of this round names this stream
     }
 
     /// A drafter-grown tree's node chances (false: none, so the rule's per-depth rates price it).

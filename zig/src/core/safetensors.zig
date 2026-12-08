@@ -1,8 +1,11 @@
 //! safetensors: the JSON header's names, dtypes, shapes and byte ranges (every backend's index), and read-only maps.
 
 const std = @import("std");
+pub const mapped_tables = @import("mapped_tables.zig");
 const Io = std.Io;
 pub const index = @import("checkpoint_index.zig");
+/// Rows a lookup reads from a mapped tensor, advised to the OS ahead of the reads (see mapped_rows.zig).
+pub const mapped_rows = @import("mapped_rows.zig");
 pub const max_header_bytes = 100_000_000;
 
 pub fn headerSize(header_len: u64, file_size: u64) error{BadSafetensors}!usize {
@@ -84,11 +87,20 @@ pub const ParseOptions = struct {
 
 /// `parseHeaderPrefixes` with the unsupported layouts' refusal a choice; every entry kept is checked the same way.
 pub fn parseHeaderOptions(arena: std.mem.Allocator, json: []const u8, data_len: usize, options: ParseOptions) !Header {
+    const object = try parseHeaderObject(arena, json);
+    return parseEntries(arena, object, data_len, options);
+}
+
+fn parseHeaderObject(arena: std.mem.Allocator, json: []const u8) !std.json.ObjectMap {
     if (json.len > max_header_bytes) return error.BadSafetensors;
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
     if (parsed != .object) return error.BadSafetensors;
+    return parsed.object;
+}
+
+fn parseEntries(arena: std.mem.Allocator, object: std.json.ObjectMap, data_len: usize, options: ParseOptions) !Header {
     var out: Header = .empty;
-    var it = parsed.object.iterator();
+    var it = object.iterator();
     while (it.next()) |kv| {
         if (std.mem.eql(u8, kv.key_ptr.*, "__metadata__")) continue;
         if (options.prefixes.len > 0) {
@@ -180,6 +192,7 @@ pub const Tensor = struct {
 /// One file's header read on its own: no mapping, and no tensor byte read or held.
 pub const Metadata = struct {
     names: Header,
+    user_metadata: ?std.json.Value,
     data: usize,
     file_size: usize,
     arena: std.heap.ArenaAllocator,
@@ -195,10 +208,17 @@ pub const Metadata = struct {
         errdefer arena.deinit();
         const text = try arena.allocator().alloc(u8, header_len);
         if (try file.readPositionalAll(io, text, 8) != text.len) return error.BadSafetensors;
-        const names = try parseHeader(arena.allocator(), text, size - 8 - header_len);
+        const object = try parseHeaderObject(arena.allocator(), text);
+        const names = try parseEntries(arena.allocator(), object, size - 8 - header_len, .{});
         // the length the ranges were checked against must still hold once the header is read
         if (try file.length(io) != size) return error.BadSafetensors;
-        return .{ .names = names, .data = 8 + header_len, .file_size = size, .arena = arena };
+        return .{
+            .names = names,
+            .user_metadata = object.get("__metadata__"),
+            .data = 8 + header_len,
+            .file_size = size,
+            .arena = arena,
+        };
     }
 
     pub fn deinit(self: *Metadata) void {

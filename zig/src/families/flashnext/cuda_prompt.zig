@@ -49,51 +49,21 @@ pub fn argmax(raw: []const u8) u32 {
     }
     return @intCast(at);
 }
-/// `n` zeroed buffers, the fill on the compute stream: a legacy-stream memset returns before it lands.
-pub fn zeros(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, n: usize, len: usize) ![]cuda.DeviceBuffer {
-    const Zeroed = struct {
-        driver: *cuda.Driver,
-        stream: cuda.Stream,
-        len: usize,
-        pub fn drain(z: @This()) void {
-            cuda.completion.drain(z.driver, z.stream, "Flash Next sequence fills did not drain before rollback");
-        }
-        fn make(z: @This()) !cuda.DeviceBuffer {
-            return cuda.DeviceBuffer.alloc(z.driver, z.len);
-        }
-        fn fill(z: @This(), b: *cuda.DeviceBuffer) !void {
-            try b.fill8(0, z.stream.handle);
-        }
-    };
-    return made(cuda.DeviceBuffer, gpa, n, Zeroed{ .driver = driver, .stream = stream, .len = len });
-}
-/// `n` buffers from `src.make`, each through `src.fill`; on a failure every buffer made so far is freed, the last too.
-fn made(comptime B: type, gpa: std.mem.Allocator, n: usize, src: anytype) ![]B {
-    const out = try gpa.alloc(B, n);
-    var held: usize = 0;
-    errdefer {
-        if (@hasDecl(@TypeOf(src), "drain")) src.drain();
-        for (out[0..held]) |*b| b.free();
-        gpa.free(out);
-    }
-    while (held < n) {
-        out[held] = try src.make();
-        held += 1; // counted before its fill, so a failed fill frees it with the rest
-        try src.fill(&out[held - 1]);
-    }
-    return out;
-}
+pub const zeros = @import("cuda_prompt_alloc.zig").zeros;
 pub const vocabulary: usize = vocab;
 /// Prompt plus reply tokens a sequence can hold: the model's window.
 pub const max_tokens: usize = weights.window;
 /// A stream's device bytes at a rank's heads (cuda_seq_bytes.zig).
 const sizes = @import("cuda_seq_bytes.zig");
+const loop_state = @import("cuda_loop_state.zig");
 pub const seqBytes = sizes.seqBytes;
 pub const seqBytesPaged = sizes.seqBytesPaged;
 pub const pooledBytes = sizes.pooledBytes;
 const Heads = @import("cuda_heads.zig").Heads;
 const round_graph = @import("cuda_round_graph.zig");
+const round_prof = @import("cuda_round_prof.zig");
 const pages = @import("cuda_pages.zig");
+const carveout = @import("cuda_carve.zig");
 /// One loaded checkpoint: the embedding table, every layer, the mixer and head, and the batched pass's scratch.
 pub const Engine = struct {
     gpa: std.mem.Allocator,
@@ -133,6 +103,12 @@ pub const Engine = struct {
     taught_rows: u64 = 0,
     /// The routing and shared widths config.json selects (cuda_widths.zig); the scratch is sized and laid out by them.
     widths: @import("cuda_widths.zig").Widths = @import("cuda_widths.zig").default,
+    /// TF_CUDA_CARVEOUT: the carveout and the planes a contiguous cache keeps there (cuda_carve.zig); null: none.
+    carve: ?carveout.Plan = null,
+    /// The pass's part profiler: present only under TF_FLASHNEXT_ROUND_PROFILE, and then the graph paths stand down.
+    prof: ?round_prof.Prof = null,
+    /// --loop-adapter overlay, with extra sequence slots; null keeps the stock model.
+    loop: ?*loop_state.Loop = null,
     pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8) !*Engine {
         return initRank(gpa, io, driver, stream, model_dir, 1, 0);
     }
@@ -154,8 +130,10 @@ pub const Engine = struct {
         e.n_layers = 0;
         e.collective = null;
         e.image_factory = null;
+        e.carve = null;
         e.round_graph = .{};
         e.graphs = .{};
+        e.loop = null;
         errdefer for (e.layers[0..e.n_layers]) |*l| l.free(gpa);
         e.model_dir = try gpa.dupe(u8, model_dir);
         errdefer gpa.free(e.model_dir);
@@ -181,6 +159,8 @@ pub const Engine = struct {
         if (head_tensor.dtype == .bf16) {
             if (!head_tensor.is(.bf16, &.{ vocab, dims })) return error.UnexpectedTensor;
             e.head_q = try @import("cuda_projection.zig").dense(gpa, driver, if (try @import("cuda_head.zig").enabled()) try @import("cuda_head.zig").shard(head_tensor, world, rank) else head_tensor);
+        } else if (head_tensor.dtype == .f8_e4m3 or head_tensor.dtype == .u8) {
+            e.head_q = try @import("cuda_projection_load.zig").loadHead(gpa, driver, &e.store, vocab, dims, world, rank);
         } else if (head_tensor.dtype == .u32 and head_tensor.rank == 2 and head_tensor.dim(1) == dims / 4) {
             if (try @import("cuda_head.zig").enabled()) return error.BadHeadSharding;
             e.head_q = try @import("cuda_tfq3.zig").loadMlx8Dense(gpa, driver, &e.store, "language_model.lm_head", vocab, dims);
@@ -230,16 +210,20 @@ pub const Engine = struct {
         e.batch_k.native_lane.fuse_split_n = fuse_split_n;
         e.batch_s = null;
         e.keep_rows = 0; // gpa.create skips the declared default: reserve sizes hc_part from it
+        e.taught_rows = 0; // nor this one: servePocket hands it to the pocket's kernels as their row scales
         e.scores = null;
         e.chunk = chunk;
         e.busy_chunk = busy;
+        e.prof = null;
+        if (batch.Kernels.roundProfile()) e.prof = try round_prof.Prof.init(driver, stream.*);
         return e;
     }
-
     pub fn deinit(e: *Engine) void {
+        if (e.prof) |*p| p.deinit();
         e.round_graph.clear();
         e.graphs.clear(e.gpa);
         e.pockets.deinit();
+        if (e.loop) |l| l.deinit();
         if (e.batch_s) |*bs| bs.free(e.gpa);
         if (e.scores) |*b| b.free();
         e.batch_k.deinit();
@@ -249,25 +233,22 @@ pub const Engine = struct {
         e.mixer.free();
         e.table.deinit();
         e.store.deinit();
+        if (e.carve) |p| carveout.close(e.gpa, p.carve);
         e.gpa.free(e.model_dir);
         e.gpa.destroy(e);
     }
-
     /// Layer `layer`'s pocket for every pass: gate rows, up rows and outputs fp32 [n, dims], the first `used` live.
     pub fn setPocket(e: *Engine, layer: usize, gate: []const f32, up: []const f32, down: []const f32, used: usize) !void {
         try e.pockets.set(e.driver, e.stream, layer, gate, up, down, used);
     }
-
     /// Layer `layer`'s pocket into gate, up and down ([n, dims] each); the neurons in use (0: none).
     pub fn pocketRead(e: *Engine, layer: usize, gate: []f32, up: []f32, down: []f32) !usize {
         return e.pockets.read(e.stream, layer, gate, up, down);
     }
-
     /// Layer `layer`'s pocket as the kernels take it, or null with no neuron in use.
     pub fn pocketOf(e: *const Engine, layer: usize) ?fb.Ops.Pocket {
         return e.pockets.of(layer, if (e.batch_s) |bs| bs.pocket_act else 0);
     }
-
     /// The pocket's kernels on the engine's stream (loaded with the first pocket).
     pub fn pocketOps(e: *const Engine) ?fb.Ops {
         return if (e.pockets.k) |*k| .{ .k = k, .s = e.stream.* } else null;
@@ -277,14 +258,14 @@ pub const Engine = struct {
     fn servePocket(ctx: *anyopaque, layer: usize, x: u64, ids: u64, wts: u64, out: u64, rows: usize) anyerror!void {
         const e: *Engine = @ptrCast(@alignCast(ctx));
         var pk = e.pocketOf(layer) orelse return;
-        pk.scale = e.taught_rows;
+        pk.scale = e.pockets.scaleOf(e.taught_rows);
         try e.pocketOps().?.pocketRows(pk, .{ .x = x, .ids = ids, .wts = wts }, out, true, rows, dims, e.widths.top_k);
     }
 
     /// The resident weights a pass reads, with the taught layers' pockets.
     pub fn model(e: *Engine) batch.Model {
         const m = e.pockets.mask();
-        return .{ .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .collective = e.collective, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .ngram = &e.ngram, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null };
+        return .{ .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .collective = e.collective, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .ngram = &e.ngram, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null, .loop = e.loop };
     }
 
     /// The weights a pass of streams that read the model as shipped reads (untaught): the pockets left out.
@@ -293,14 +274,12 @@ pub const Engine = struct {
         m.pocket = null;
         return m;
     }
-
     /// A fresh cache. `cap` is how many tokens it can hold, prompt plus generated.
     pub fn newSeq(e: *Engine, cap: usize) !Seq {
         if (cap == 0 or cap > max_tokens) return error.UnexpectedTensor;
         const test_pages = try pages.pageTest();
         return e.newSeqOn(cap, if (test_pages > 0) try pages.testPages(e.gpa, e.driver, e.stream.*, cap, test_pages) else null);
     }
-
     /// A fresh cache whose attention caches are `given` pages (owned by the cache from here), else contiguous.
     pub fn newSeqOn(e: *Engine, cap: usize, given: ?pages.Paged) !Seq {
         var paged = given;
@@ -329,12 +308,14 @@ pub const Engine = struct {
         // One rollback owns every published array, and drains before releasing any destination.
         errdefer seq.deinit(e.gpa);
         seq.logits = try e.gpa.alloc(u8, vocab * 2);
-        seq.conv = try zeros(e.gpa, e.driver, e.stream.*, linear_n, sizes.convBytes(e.heads));
-        seq.state = try zeros(e.gpa, e.driver, e.stream.*, linear_n, sizes.stateBytes(e.heads));
-        seq.kc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .key) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.kvBytes(cap, e.heads));
-        seq.vc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .value) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.kvBytes(cap, e.heads));
-        seq.ikc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .index) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.indexBytes(cap));
-        seq.pooled = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .pooled) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, pooledBytes(cap));
+        seq.conv = try zeros(e.gpa, e.driver, e.stream.*, linear_n + loop_state.slotsOf(e.loop)[0], sizes.convBytes(e.heads), &.{});
+        seq.state = try zeros(e.gpa, e.driver, e.stream.*, linear_n + loop_state.slotsOf(e.loop)[0], sizes.stateBytes(e.heads), &.{});
+        // TF_CUDA_CARVEOUT: a contiguous cache's first planes in the carveout while no other cache holds it
+        if (seq.paged == null) if (e.carve) |c| try c.take(&seq.carved, cap);
+        seq.kc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .key) else try zeros(e.gpa, e.driver, e.stream.*, attn_n + loop_state.slotsOf(e.loop)[1], sizes.kvBytes(cap, e.heads), seq.carved.of(.key));
+        seq.vc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .value) else try zeros(e.gpa, e.driver, e.stream.*, attn_n + loop_state.slotsOf(e.loop)[1], sizes.kvBytes(cap, e.heads), seq.carved.of(.value));
+        seq.ikc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .index) else try zeros(e.gpa, e.driver, e.stream.*, attn_n + loop_state.slotsOf(e.loop)[1], sizes.indexBytes(cap), seq.carved.of(.index));
+        seq.pooled = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .pooled) else try zeros(e.gpa, e.driver, e.stream.*, attn_n + loop_state.slotsOf(e.loop)[1], pooledBytes(cap), seq.carved.of(.pooled));
         seq.tail = try cuda.DeviceBuffer.alloc(e.driver, ple_tail_n * wide * 2);
         try seq.tail.fill8(0, e.stream.handle);
         return seq;
@@ -417,14 +398,17 @@ pub const Engine = struct {
             .m = if (seq.untaught) e.shipped() else e.model(),
             .seq = seq.view(scores),
             .hooks = hooks,
+            .prof = if (e.prof) |*p| p else null,
         };
-        if (try @import("cuda_prompt_windows.zig").forwardGraph(e, Tri, &p, seq, ids, hooks)) return;
+        if (e.prof == null and try @import("cuda_prompt_windows.zig").forwardGraph(e, Tri, &p, seq, ids, hooks)) return;
         if (hooks.tail) |t| try t.first(e.stream.*);
         var at: usize = 0;
         while (at < ids.len) {
             const n = @min(s.cap, ids.len - at);
             const last = at + n == ids.len;
-            e.ngram.warmAhead(ids, at + n, @min(ids.len, at + n + s.cap));
+            // Borrows immutable ids and post-init ngram readers until defer ahead.join() runs each iteration.
+            var ahead = e.ngram.warmAsync(ids, at + n, @min(ids.len, at + n + s.cap));
+            defer ahead.join();
             p.hooks.logits = if (last) hooks.logits else .none;
             p.hooks.streams = if (hooks.streams != 0) hooks.streams + at * wide * 2 else 0;
             try p.chunk(ids[at..][0..n], seq.fed + at, if (last and hooks.logits != .none and hooks.host_logits) seq.logits else null);
@@ -472,11 +456,12 @@ pub const Engine = struct {
             .seq = rows[0].seq,
             .lanes = rows,
             .hooks = .{ .logits = .all, .logits_out = out },
+            .prof = if (e.prof) |*p| p else null,
         };
         const has_media = for (seqs) |q| {
             if (q.media != null) break true;
         } else false;
-        if (e.collective != null and round_graph.enabled() and !has_media and e.layers[0].dense_cut == null) {
+        if (e.prof == null and e.collective != null and round_graph.enabled() and !has_media and e.layers[0].dense_cut == null) {
             const key = try round_graph.Key.init(seqs, s.ids, scores, out);
             e.collective.?.round_graph = &e.round_graph;
             try e.round_graph.run(key, &p, ids);
@@ -507,6 +492,8 @@ pub const Seq = struct {
     pooled: []cuda.DeviceBuffer,
     /// kc, vc, ikc and pooled as borrowed views of page 0 of these pages (null: each its own contiguous buffer).
     paged: ?pages.Paged = null,
+    /// The first of kc, vc, ikc and pooled when they are the carveout's planes, given back at deinit.
+    carved: carveout.Carved = .{},
     tail: cuda.DeviceBuffer,
     history: [2]i64,
     fed: usize,
@@ -534,6 +521,7 @@ pub const Seq = struct {
         freeBufs(s.vc);
         freeBufs(s.ikc);
         freeBufs(s.pooled);
+        s.carved.give(); // freeBufs leaves borrowed planes alone; the drain above has run
         gpa.free(s.conv);
         gpa.free(s.state);
         gpa.free(s.kc);
@@ -554,44 +542,13 @@ test {
     _ = @import("cuda_prompt_index_test.zig");
 }
 
-test "a failed fill frees the buffer it was filling and every one before it" {
-    const Fake = struct {
-        live: *usize,
-        pub fn free(b: *@This()) void {
-            b.live.* -= 1;
-        }
-    };
-    const Src = struct {
-        live: *usize,
-        fills: *usize,
-        fail_at: usize,
-        fn make(s: @This()) !Fake {
-            s.live.* += 1;
-            return .{ .live = s.live };
-        }
-        fn fill(s: @This(), _: *Fake) !void {
-            s.fills.* += 1;
-            if (s.fills.* == s.fail_at) return error.FillFailed;
-        }
-    };
-    for ([_]usize{ 1, 2, 4 }) |fail_at| {
-        var live: usize = 0;
-        var fills: usize = 0;
-        try std.testing.expectError(error.FillFailed, made(Fake, std.testing.allocator, 4, Src{ .live = &live, .fills = &fills, .fail_at = fail_at }));
-        try std.testing.expectEqual(@as(usize, 0), live);
-    }
-    var live: usize = 0;
-    var fills: usize = 0;
-    const all = try made(Fake, std.testing.allocator, 3, Src{ .live = &live, .fills = &fills, .fail_at = 0 });
-    defer std.testing.allocator.free(all);
-    try std.testing.expectEqual(@as(usize, 3), live);
-}
-
 pub const parseChunk = chunks.parseChunk;
 pub const chunkRows = chunks.chunkRows;
 
 test {
     _ = @import("cuda_sequence_completion_test.zig");
+    _ = @import("cuda_prompt_alloc.zig");
+    _ = @import("cuda_prompt_test.zig");
     _ = chunks;
     _ = sizes;
 }

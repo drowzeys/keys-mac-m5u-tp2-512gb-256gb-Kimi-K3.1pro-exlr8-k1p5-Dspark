@@ -8,11 +8,14 @@ pub const safetensors = @import("core/safetensors.zig");
 /// torch.save archives and WAV files: Drama 3's codec and clips, through its `core` shim.
 pub const torch_pth = @import("core/torch_pth.zig");
 pub const wav = @import("core/wav.zig");
+pub const y4m = @import("core/y4m.zig");
 pub const gguf = @import("core/gguf.zig");
+pub const fitq = @import("core/fitq.zig");
 pub const Checkpoint = checkpoint_host.Checkpoint;
 pub const checkpoint_host = @import("core/checkpoint.zig");
 pub const checkpoint_file_cache = @import("core/checkpoint_file_cache.zig");
 pub const digest_cache = @import("core/digest_cache.zig");
+pub const disk_checkpoint_identity = @import("core/disk_checkpoint_identity.zig");
 pub const checkpoint_identity = @import("core/checkpoint_identity.zig");
 pub const checkpoint_metal = checkpoint;
 pub const qwen27 = @import("families/qwen27/qwen27.zig");
@@ -29,14 +32,21 @@ pub const idol = @import("families/idol/idol.zig");
 /// Unlimited-OCR-2 on Metal: document pages to text (its image encoder and decoder).
 pub const uocr = @import("families/uocr/uocr.zig");
 pub const checkpoint = @import("core/checkpoint_metal.zig");
+pub const dflash_checkpoint = @import("core/dflash_checkpoint.zig");
+pub const dflash_affine = @import("core/dflash_affine.zig");
+pub const dflash_projection = @import("core/dflash_projection.zig");
 pub const shard_edit = @import("core/shard_edit.zig");
 pub const lora_merge = @import("core/lora_merge_dir.zig");
+pub const tune_profile = @import("core/tune_profile.zig");
+pub const tune_runner = @import("core/tune_runner.zig");
 pub const npy = @import("core/npy.zig");
 pub const picture = @import("core/picture/picture.zig");
 pub const audio = @import("core/audio.zig");
+pub const mel = @import("core/mel.zig");
 pub const ids_json = @import("core/ids_json.zig");
 pub const lanes = @import("lanes");
 pub const explain = @import("core/explain.zig");
+pub const pipeline_registry = @import("core/pipeline_registry.zig");
 pub const inkling2_native = @import("inkling2_native.zig");
 pub const inkling2_small_native = @import("inkling2_small_native.zig");
 pub const inkling2_metal_host = @import("families/inkling2/metal/metal.zig");
@@ -55,6 +65,8 @@ pub const quant = @import("core/quant/quant.zig");
 pub const exl3_format = @import("core/exl3_format.zig");
 pub const exl3_load = @import("core/exl3_load.zig");
 pub const exl3_projection = @import("core/exl3_projection.zig");
+pub const exl3_projection_row_ref = exl3_projection.row_ref;
+pub const exl3_projection_decode = exl3_projection.decoder;
 pub const exlr8 = @import("core/exlr8.zig");
 pub const exlr8_projection = @import("core/exlr8_projection.zig");
 pub const exlr8_dense_gpu = @import("core/exlr8_dense_gpu.zig");
@@ -72,6 +84,7 @@ pub const flashnext_fsr_contract = @import("families/flashnext/fsr_contract_sour
 pub const flashnext_scale_index_fixture = @import("families/flashnext/scale_index_fixture.zig");
 pub const flashnext_grouped_fixture = @import("families/flashnext/grouped_fixture.zig");
 pub const flashnext_prompt_index_fixture = @import("families/flashnext/prompt_index_fixture.zig");
+pub const flashnext_ane_contract = @import("families/flashnext/ane_contract.zig");
 pub const flashnext_replay = @import("families/flashnext/replay.zig");
 pub const flashnext_shape = @import("flashnext_memory").shape;
 pub const flashnext_shape_sources = @import("families/flashnext/shape_sources.zig");
@@ -117,6 +130,7 @@ test {
     _ = @import("families/lfm3/model.zig");
     _ = @import("families/lfm3/state.zig");
     _ = @import("families/lfm3/qk_segments_test.zig"); // a shared round's qk in one dispatch (Metal)
+    _ = @import("families/lfm3/argmax_test.zig"); // the greedy pick on the GPU against greedy.select (Metal)
     _ = @import("families/lfm3/snapshot.zig");
     _ = @import("families/lfm3/image.zig");
     _ = @import("families/nemotron/prefill_kernels.zig"); // Compile the prompt-chunk sources in tests.
@@ -170,13 +184,15 @@ pub const shared_kv = @import("core/shared_kv.zig");
 pub const kv_pool = @import("core/kv_pool.zig");
 pub const kv_prompts = @import("core/kv_prompts.zig");
 
-pub const rope_freq = @import("core/rope_freq.zig");
+pub const rope_freq = @import("rope_freq");
 
 pub const shared_attention = @import("core/shared_attention.zig");
-/// Runtime-shaped Metal blocks (core/metal_blocks.zig): block products, the sigmoid MoE layer, row glue.
+/// Runtime-shaped Metal blocks (core/metal_blocks.zig): block products, the sigmoid MoE layer, row glue, NVFP4.
 pub const block_rows = @import("core/block_rows.zig");
 pub const moe_sigmoid = @import("core/moe_sigmoid.zig");
 pub const row_glue = @import("core/row_glue.zig");
+pub const nvfp4_round_metal = @import("core/nvfp4_round_metal.zig");
+pub const sparse_rows_metal = @import("core/sparse_rows_metal.zig");
 
 pub const tile_qmm = @import("core/tile_qmm.zig");
 

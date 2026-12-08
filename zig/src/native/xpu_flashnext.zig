@@ -11,6 +11,7 @@ const default_context: i64 = 16384;
 const max_context: i64 = 262144;
 
 const Spec = struct {
+    pub const logprobs = true;
     pub const model_type = "qwen4_exp";
     pub const name = "flashnext-xpu";
     pub const Engine = fn_xpu.Engine;
@@ -107,6 +108,10 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         problem.* = why;
         return null;
     }
+    if (o.drafts and (o.drafter != null or o.drafter_name != null)) {
+        problem.* = "--drafter: XPU Flash Next has no causal DFlash2 execution path; external drafts cannot use the target's MTP head";
+        return null;
+    }
     const tp = try resolveTp(o);
     if (tp != 1 and tp != 2 and tp != 4) {
         problem.* = try std.fmt.allocPrint(a, "the XPU engine supports --tp 1, 2 or 4 for Qwen3.8 Flash Next, not {d}", .{tp});
@@ -133,6 +138,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const chunks = .{ .busy = chunk_busy, .solo = chunk_solo };
     const mtp_depth: u32 = try settings.read(u32, "XPU_MTP_DEPTH", 6);
     const mtp_conf: f64 = try settings.read(f64, "XPU_MTP_CONF", -0.4);
+    const host_cache: bool = try settings.read(bool, "XPU_HOST_CACHE", false);
 
     const engine = fn_xpu.Engine.init(gpa, io, o.dir, .{
         .context = @intCast(window),
@@ -142,6 +148,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .solo_rows = chunks.solo,
         .mtp_drafts = mtp_depth,
         .mtp_conf = mtp_conf,
+        .host_cache = host_cache,
     }) catch |err| {
         problem.* = try std.fmt.allocPrint(a, "the XPU engine could not load the Flash Next checkpoint from {s} at tp={d}: {s}", .{ o.dir, tp, @errorName(err) });
         return null;
@@ -157,10 +164,11 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const per_seq = engine.r.seqBytesPerRank(@intCast(window));
     // First sequence (`own`) is already allocated inside `engine.r.devs[0].allocated`!
     const ask_extra: u32 = if (o.lanes > 1) @min(o.lanes - 1, 31) else 0;
+    const want_vram_reserve: u64 = if (host_cache) 0 else want_cache;
     const extra = admit.streamsThatFit(
         .{ .free = mem_free, .size = mem_size, .allocated = engine.r.devs[0].allocated },
         margin,
-        want_cache,
+        want_vram_reserve,
         per_seq,
         ask_extra,
         31,
@@ -193,15 +201,16 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const snapshots = drafted or Spec.plainSequences(engine);
     h.startup = try std.fmt.allocPrint(
         gpa,
-        "Intel GPU engine: {s} (tp={d}, {d:.2} GiB/GPU, {d:.1} GiB PLE in host RAM, context {d}{s}; {d} stream(s))",
+        "Intel GPU engine: {s} (tp={d}, {d:.2} GiB/GPU, {d:.1} GiB PLE in host RAM, context {d}{s}; {d} stream(s), cache={s})",
         .{
-            if (engine.r.shp.model.fp8) "Qwen4-35B-A3B FP8 W8A16" else "Qwen3.8 Flash Next",
+            if (engine.r.shp.model.fp8) "Qwen4-35B-A3B FP8 W8A16" else if (engine.r.shp.model.layers == 40) "Qwen4-35B-A3B MLX-Q4-G32" else "Qwen3.8 Flash Next",
             tp,
             @as(f64, @floatFromInt(engine.allocatedBytesPerRank())) / (1 << 30),
             @as(f64, @floatFromInt(engine.r.ngram.total_bytes)) / (1 << 30),
             window,
             if (drafted) ", MTP drafts on" else ", plain decode",
             h.backend.streams,
+            engine.cacheName(),
         },
     );
 
@@ -211,13 +220,11 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .context_window = @intCast(window),
         .context_fitted = true,
         .startup = h.startup,
+        .logprobs = engine.r.shp.model.layers == 40,
     });
 
     const left_after_streams = mem_free -| (@as(u64, extra) * per_seq);
-    const cache_budget: u64 = if (snapshots and left_after_streams > margin)
-        @min(want_cache, left_after_streams - margin) * tp
-    else
-        0;
+    const cache_budget: u64 = fn_xpu.host_cache.resolveCacheBudget(host_cache, snapshots, want_cache, left_after_streams, margin, tp);
     if (cache_budget > 0) {
         const rules = if (Spec.plainSequences(engine)) Spec.plain_cache_rules else Spec.cache_rules;
         h.cache = api.prompt_cache.Store.init(gpa, h.backend.snapshots(), rules, cache_budget);
@@ -238,4 +245,21 @@ test "Flash Next XPU keeps explicit --tp 1 and refuses invalid --tp before devic
     var problem: []const u8 = "";
     try std.testing.expect(try open(arena.allocator(), std.testing.allocator, std.testing.io, .{ .dir = "does-not-exist", .model_type = "qwen4_exp", .tp = 3 }, &problem) == null);
     try std.testing.expect(std.mem.indexOf(u8, problem, "--tp 1, 2 or 4") != null);
+}
+
+test "flashnext drafter refusal: the XPU open refuses an external DFlash2 request before checkpoint or device access" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "qwen4_exp", "qwen4_moe" }) |family| {
+        var problem: []const u8 = "";
+        const result = try open(arena.allocator(), std.testing.allocator, std.testing.io, .{
+            .dir = "missing-target",
+            .model_type = family,
+            .drafter = "missing-causal-drafter",
+            .drafts = true,
+            .tp = 2,
+        }, &problem);
+        try std.testing.expect(result == null);
+        try std.testing.expect(std.mem.indexOf(u8, problem, "causal DFlash2 execution") != null);
+    }
 }

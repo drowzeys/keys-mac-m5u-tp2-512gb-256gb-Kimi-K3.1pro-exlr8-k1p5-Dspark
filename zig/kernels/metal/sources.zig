@@ -83,8 +83,8 @@ pub const core_tile_qmm = @embedFile("core/tile_qmm.metal") ++ @embedFile("core/
 pub const core_exl3_projection = @embedFile("core/exl3_projection.metal");
 /// The EXL3 projection with its 2-16 row bodies and the gate/up pair's SwiGLU (`core/exl3_rows.metal`).
 pub const core_exl3_rows = core_exl3_projection ++ @embedFile("core/exl3_rows.metal");
-pub const core_exlr8_projection = @embedFile("core/exlr8_projection.metal");
-pub const core_exlr8_dense = @embedFile("core/exlr8_dense.metal");
+pub const core_exlr8_projection = @embedFile("core/exlr8_codebooks.h") ++ @embedFile("core/exlr8_projection.metal");
+pub const core_exlr8_dense = @embedFile("core/exlr8_codebooks.h") ++ @embedFile("core/exlr8_dense_v4.h") ++ @embedFile("core/exlr8_dense.metal");
 pub const core_exlr8_prompt = @embedFile("core/exlr8_prompt.metal");
 pub const core_exlr8_dense_prompt = @embedFile("core/exlr8_dense_prompt.metal");
 pub const core_tfq5 = @embedFile("core/tfq5.metal");
@@ -129,6 +129,9 @@ pub const flashnext_qmm6 = @embedFile("prefill/qmm6_nax.metal") ++ @embedFile("p
 pub const flashnext_qmmw = @embedFile("prefill/qmmw_nax.metal");
 /// Flash Next prompt-chunk glue: hyper-connection pieces, router rows, top-k, the expert sort, gathers and scatters.
 pub const flashnext_prompt = core_copy_u32 ++ core_stream_rinv ++ @embedFile("prefill/fn_prompt.metal");
+
+/// The shared expert's Neural Engine share: the fp16 plane pack and the activated-column merge.
+pub const flashnext_ane = @embedFile("prefill/fn_ane.metal");
 /// Flash Next block selection in GPU-side rounds: per-row metadata from the arena and pooling at absolute blocks.
 pub const flashnext_select = withRotaryScalar(@embedFile("prefill/fn_select.metal"));
 /// Flash Next indexer pooling at an image stream's block positions (the standard frame on the shared sessions).
@@ -241,6 +244,8 @@ pub const glm_index_nax = @embedFile("glm_index_nax.metal");
 pub const glm_select = @embedFile("glm_select.metal");
 /// A prompt chunk's MLA absorb on the tensor units (nax.h inlined at load).
 pub const glm_absorb_nax = @embedFile("glm_absorb_nax.metal");
+/// GLM-5.3-Flash Living Weights shared-expert SwiGLU pocket kernels (#1567).
+pub const glm_pocket = @embedFile("glm_pocket.metal");
 /// A MoE layer's route in two launches (core/moe_route.zig): router logits, then the top-k and the expert groups.
 pub const core_moe_route = @embedFile("core/moe_route.metal");
 pub const core_tree_round = @embedFile("core/tree_round.metal");
@@ -270,12 +275,18 @@ pub const core_block_rows = @embedFile("core/block_rows.metal");
 pub const core_moe_sigmoid = @embedFile("core/moe_sigmoid.metal");
 /// Embedding widen, RMS norms and the sandwich add, q/k norms with RoPE into a cache (core/row_glue.zig).
 pub const core_row_glue = @embedFile("core/row_glue.metal");
+/// NVFP4 round trip of bf16 rows in place, 16 a group: Kolibri 1.1's K and V (core/nvfp4_round_metal.zig).
+pub const core_nvfp4_round = @embedFile("core/nvfp4_round.metal");
+/// Kolibri 1.1's selection: index scores, an exact row top-k, lists and masks (core/sparse_rows_metal.zig).
+pub const core_sparse_rows = @embedFile("core/sparse_rows.metal");
 /// The core DeltaNet kernels (core/deltanet_kernels.zig).
 pub const core_deltanet = @embedFile("core/deltanet.metal") ++ "\n" ++ @embedFile("core/deltanet_slots.metal") ++ "\n" ++ @embedFile("core/deltanet_sums.metal");
 /// SenseNova-Loop two-stream mHC routing, stream enter/leave collapse, and norm kernels.
 pub const core_sensenova_mhc = @embedFile("core/sensenova_mhc.metal");
 /// SenseNova-Loop BF16 row matvec and nax.h prefill GEMM kernels.
 pub const qwen27_bf16_linear = @embedFile("qwen27/bf16_linear.metal");
+/// Qwen3.6-35B-A3B (qwen3_5_moe) Living Weights gated shared-expert pocket kernels (#1802).
+pub const qwen3_5_moe_pocket = @embedFile("qwen3_5/moe_pocket.metal");
 /// SenseNova-Loop AWQ W4A16 g128 lossless FP32-metadata M5 and M3 kernels.
 pub const qwen27_awq_w4a16 = @embedFile("qwen27/awq_w4a16.metal") ++ "\n" ++ @embedFile("qwen27/awq_m5_fast.metal");
 /// 4-bit projections on simdgroup-matrix tiles before the M5 (core/simd_qmm.zig).
@@ -395,3 +406,5 @@ pub const inkling2_tfq3 = @import("inkling2/tfq3_sources.zig").tfq3;
 pub const glm_dflash_opt = @embedFile("glm_dflash_opt.metal");
 /// Qwen27 flat activation shares the production specialization with its contract.
 pub const q27_mlp_xs = @embedFile("qwen27/mlp_xs.metal");
+
+pub const gemma4_exlr8 = core_exlr8_dense ++ @embedFile("gemma4/exlr8.metal");

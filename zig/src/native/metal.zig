@@ -30,6 +30,7 @@ const modelContext = @import("cuda_window.zig").modelContext; // the window from
 const gibBytes = metal_shared.gibBytes;
 pub const backends: []const []const u8 = &.{"metal"};
 pub const metal4 = true;
+pub const planMetal = @import("metal_plan.zig").run;
 /// `tensorfold device`: the share of RAM the load limit grants (cache_fit's ceiling).
 pub const load_share_percent: u64 = cache_fit.SHARE_PERCENT;
 pub const serves: []const []const u8 = &.{ "--checkpoint-slots", "--spill-gib", "--mtp-drafts", "--mtp-confidence" };
@@ -44,7 +45,7 @@ const affine_widths = blk: {
     break :blk &done;
 };
 /// Flash Next's: the MLX affine widths, and TFQ3 when the checkpoint holds its .tffpw records (tfq3_files.hasRecords).
-const flashnext_formats = affine_widths.* ++ [_][]const u8{@import("flashnext_memory").tfq3_files.format};
+const flashnext_formats = affine_widths.* ++ [_][]const u8{ @import("flashnext_memory").tfq3_files.format, "exlr8" };
 /// Gemma 4's: MLX affine 2-6 or 8 bits in groups of 64, uniform or per module (oQ packs).
 const gemma4_widths: []const []const u8 = &.{ "mlx-q2g64", "mlx-q3g64", "mlx-q4g64", "mlx-q5g64", "mlx-q6g64", "mlx-q8g64" };
 pub const families: []const api.Family = &.{
@@ -64,7 +65,7 @@ pub const families: []const api.Family = &.{
     .{ .model_type = "lfm3_vl", .formats = &.{ "mlx-q4g32", "mlx-q4g64", "mlx-q6g64", "mlx-q8g64" } },
     .{ .model_type = "lfm2_moe", .formats = &.{ "mlx-q4g64", "mlx-q6g64", "mlx-q8g64" } },
     .{ .model_type = "glm_moe_dsa", .formats = &.{"exlr8"} },
-    .{ .model_type = "gemma4", .formats = gemma4_widths },
+    .{ .model_type = "gemma4", .formats = &.{ "mlx-q2g64", "mlx-q3g64", "mlx-q4g64", "mlx-q5g64", "mlx-q6g64", "mlx-q8g64", "exlr8" } },
     .{ .model_type = "gemma4_unified", .formats = gemma4_widths },
     .{ .model_type = "step5_vl", .formats = &.{"mlx-q2g128"} },
     .{ .model_type = "spark2_5", .formats = &.{ "bf16", "mlx-q2g64", "mlx-q3g64", "mlx-q4g64", "mlx-q5g64", "mlx-q6g64", "mlx-q8g64" } },
@@ -104,7 +105,6 @@ const Host = struct {
     round: nemotron.gpu_round.Options = .{ .depth = 8 }, // a lone greedy stream's GPU-side rounds, as the CLI runs them
     slide: ?metal_slide.Registration = null, // Sliding Weights' learner, with --slide
     folded_mem: ?*mem_ctrl.Holder = null, // Folded Memory Weights v3 controller
-
     /// A lone greedy stream's rounds on the GPU until it finishes, or a hand-over to the lane core (true).
     fn lone(ctx: *anyopaque, s: *lanes.Stream, hooks: api.LoneHooks) anyerror!bool {
         const h: *Host = @ptrCast(@alignCast(ctx));
@@ -117,7 +117,6 @@ const Host = struct {
         const h: *Host = @ptrCast(@alignCast(ctx));
         h.host.halt(reason);
     }
-
     fn close(ctx: *anyopaque) void {
         const h: *Host = @ptrCast(@alignCast(ctx));
         h.host.stop();
@@ -155,7 +154,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         return @import("kimi_metal.zig").open(a, gpa, io, o, problem);
     const qwen4 = @import("qwen4").family;
     if (std.mem.eql(u8, o.model_type, "qwen4") or std.mem.eql(u8, o.model_type, "qwen4_text") or
-        qwen4.metal_tfq6.matches(gpa, io, o.dir, o.model_type) or qwen4.moe_quant.matches(gpa, io, o.dir, o.model_type))
+        qwen4.metal_tfq6.matches(gpa, io, o.dir, o.model_type) or qwen4.moe_quant.matches(gpa, io, o.dir, o.model_type) or qwen4.exlr8_release.matches(io, o.dir, o.model_type))
         return @import("qwen4_metal.zig").open(a, gpa, io, o, problem);
     if (std.mem.eql(u8, o.model_type, "qwen3")) return @import("qwen3_metal.zig").open(a, gpa, io, o, problem);
     if (std.mem.eql(u8, o.model_type, "hy_v4_flash")) return @import("hy4_metal.zig").open(a, gpa, io, o, problem);
@@ -270,6 +269,9 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         const S = nemotron.snapshot.Cached;
         const L = nemotron.learned_prompts;
         h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = h.metal, .vtable = &.{ .bytes = S.snapBytes, .save = S.snapSave, .restore = S.snapRestore, .drop = S.snapDrop, .write = L.snapWrite, .read = L.snapRead, .forget = L.snapForget, .forget_checked = api.prompt_cache.singleForgetChecked, .reclaim = api.prompt_cache.singleReclaim, .rows = &@import("nemotron_disk.zig").image } }, .{ .lookahead = 1, .planned = true }, plan.budget_bytes);
+        if (o.confidential_keep_seconds > 0) h.cache.?.confide(); // also wipes any removal record
+        h.metal.wipe_kept = o.confidential_keep_seconds > 0;
+        h.host.info_.confidential_keep = true;
         h.host.cache = &h.cache.?; // the lane host's store: a Sliding Weights step that moves weights clears it
         h.host.info_.prompt_cache = true;
     }
@@ -283,11 +285,11 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         };
         if (o.learn_conversations) {
             if (h.cache) |*store| {
-                const r = try api.prompt_cache.rows.attach(gpa, store, .{ .root = root, .identity = id.id, .cap = gibBytes(o.learn_gib), .floor = gibBytes(o.learn_min_free_gib), .daily = gibBytes(o.learn_daily_gib), .max_age_s = o.learn_max_age_s, .lookahead = store.rules.lookahead, .planned = store.rules.planned, .spill = o.spill, .slots = spill.slots(o) });
+                const r = try api.prompt_cache.rows.attach(gpa, store, .{ .root = root, .identity = id.id, .cap = gibBytes(o.learn_gib), .floor = gibBytes(o.learn_min_free_gib), .daily = gibBytes(o.learn_daily_gib), .max_age_s = o.learn_max_age_s, .reclaim_others = o.learn_reclaim_others, .lookahead = store.rules.lookahead, .planned = store.rules.planned, .spill = o.spill, .slots = spill.slots(o) });
                 r.prefill_rate = id.rate;
             }
         } else {
-            h.learned = try api.prompt_imprint.Imprint.open(h.metal.gpa, root, id.id, gibBytes(o.learn_gib));
+            h.learned = try api.prompt_imprint.Imprint.openReclaiming(h.metal.gpa, root, id.id, gibBytes(o.learn_gib), o.learn_reclaim_others);
             std.log.info("nemotron: learned prompt states in {s} ({d} known, {d} of {d} MiB)", .{ h.learned.?.dir, h.learned.?.metas.items.len, h.learned.?.total() >> 20, gibBytes(o.learn_gib) >> 20 });
             h.learned.?.admission.floor = gibBytes(o.learn_min_free_gib);
             if (h.cache) |*store| store.imprint = &h.learned.?;
@@ -322,19 +324,19 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     try h.host.start();
     return .{ .engine = h.host.engine(), .close = Host.close, .ctx = h, .halt = Host.halt };
 }
-
 pub const prompt_int8_refusal = "--prompt-precision int8 is the CUDA Qwen3.5 engine's; the Metal engines prompt in bf16: serve without it";
 /// Flash Next's replay engine copies on the GPU from its own history: it reads no Recall record yet.
 const recall_refusal = "--recall drafts from a record in the lane engine's rounds; " ++
     "Flash Next's replay engine copies from its own history on the GPU and reads no record yet: " ++
     "serve it without --recall, --recall-dir, --recall-gib or --recall-read-only";
-
 /// Refused before any weights load: absent family learners and unsupported disk-state options.
 fn refusal(a: Allocator, o: api.Open, dense: bool) !?[]const u8 {
     const t = o.model_type;
+    if (o.variant != null and !dense and !isGemma4(t)) return "--variant selects an EXLR8 manifest; this family has no native variant selector";
     const loop_sn = q27_eng.isSenseNova(t);
     if (o.kv8) return "--kv-cache fp8 keeps fp8 caches on CUDA; the Metal engines keep bf16: serve without it";
     if (o.prompt_int8) return prompt_int8_refusal;
+    if (o.loops != null) return "--loops: Metal supports --loops for Qwen4 Loop4-HC checkpoints only; serve without it";
     const supports_v3 = !mem_ctrl.useLegacyPocket() and (std.mem.eql(u8, t, "nemotron_h") or std.mem.eql(u8, t, "qwen3_5") or std.mem.eql(u8, t, "qwen3_5_moe"));
     if (!learners.supports(t) and !supports_v3) if (try o.slideRefusal(a, "Macs")) |why| return why;
     if (@import("qwen27_mtp.zig").refusal(o.mtp_drafts, o.mtp_confidence, o.drafter != null, (std.mem.eql(u8, t, "qwen3_5") or std.mem.eql(u8, t, "qwen3_5_moe")) and dense)) |why| return why;
@@ -370,7 +372,7 @@ fn openQwen27(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[
     const learn = spill.qwen27(o, drafter);
     const witness = try q27_witness.begin(gpa, io, o); // before the load: stamps, and the libraries it builds
     defer q27_witness.release(witness);
-    const h = qwen27.open(gpa, io, o.dir, .{ .context = @intCast(context), .streams = o.lanes, .streams_fixed = o.lanes_fixed, .drafts = if (sn) o.drafts else true, .drafter = drafter, .drafter_name = o.drafter_name, .drafter_bits = o.drafter_bits, .mtp_drafts = if (o.drafts) o.mtp_drafts else null, .mtp_confidence = o.mtp_confidence, .cache_gib = o.prompt_cache_gib, .cache_over_cap = o.prompt_cache_over_cap, .decode_share = o.decode_share, .glp = o.glp, .learn = learn, .vision = o.vision, .rope_yarn = if (sn) o.rope_yarn else null, .slide = o.slide, .myelin = .{ .on = o.myelin, .cache_dir = o.myelin_cache_dir, .no_cache = o.myelin_no_cache, .model_dir = o.dir } }, a, &why) catch |err| {
+    const h = qwen27.open(gpa, io, o.dir, .{ .context = @intCast(context), .streams = o.lanes, .streams_fixed = o.lanes_fixed, .drafts = if (sn) o.drafts else true, .drafter = drafter, .drafter_name = o.drafter_name, .drafter_bits = o.drafter_bits, .mtp_drafts = if (o.drafts) o.mtp_drafts else null, .mtp_confidence = o.mtp_confidence, .cache_gib = o.prompt_cache_gib, .cache_over_cap = o.prompt_cache_over_cap, .decode_share = o.decode_share, .glp = o.glp, .learn = learn, .vision = o.vision, .rope_yarn = if (sn) o.rope_yarn else null, .exlr8_variant = o.variant, .slide = o.slide, .myelin = .{ .on = o.myelin, .cache_dir = o.myelin_cache_dir, .no_cache = o.myelin_no_cache, .model_dir = o.dir } }, a, &why) catch |err| {
         problem.* = if (why.len > 0) why else try std.fmt.allocPrint(a, "the native {s} engine cannot load {s} ({s})", .{ if (sn) "SenseNova" else "Qwen (27B class)", o.dir, @errorName(err) });
         return null;
     };
@@ -393,7 +395,7 @@ pub fn openFlashNext(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, prob
         return null;
     };
     const paired = o.speed_up != null or std.c.getenv("TF_FLASHNEXT_TP") != null;
-    if (tf.flashnext_engine.openRefusal(admitted, o.vision != null, paired, o.learn != null or o.learn_conversations, o.mtp_drafts, o.mtp_confidence)) |text| {
+    if (tf.flashnext_engine.openRefusal(admitted, paired, o.learn != null or o.learn_conversations, o.mtp_drafts, o.mtp_confidence)) |text| {
         problem.* = text;
         return null;
     }
@@ -588,4 +590,8 @@ test "--slide is accepted by Nemotron and Qwen3.5/Qwen3.8 and refused by unsuppo
 
 test "qwen27 rope policy: --rope-yarn and resolved ceiling refusals" {
     try @import("slide_open_test.zig").qwen27RopeChecks(open);
+}
+
+test "--loops is refused by non-Qwen4 Metal families before any load" {
+    try @import("loops_open_test.zig").check(refusal, open);
 }

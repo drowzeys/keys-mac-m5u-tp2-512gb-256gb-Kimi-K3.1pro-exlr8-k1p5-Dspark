@@ -3,10 +3,13 @@ const check = @import("draft_sources_check.zig").check;
 const present = @import("draft_sources_check.zig").present;
 
 comptime {
+    _ = @import("xpu_flashnext.zig"); // its "flashnext drafter refusal:" test opens the POSIX loader: own step, not Windows
     _ = @import("xpu_sampled_topk_test.zig"); // and so do these
     _ = @import("xpu_dflash2_test.zig"); // its tests run under this file's "draft sources:" filter
     _ = @import("xpu_dflash2_depth_test.zig"); // the core depth sweep on the XPU adapter
+    _ = @import("xpu_lane_logrows_test.zig");
     _ = @import("xpu_logrow.zig"); // the logprob row's own test
+    _ = @import("xpu_dflash2_lone_test.zig");
 }
 
 test "draft sources: XPU Qwen27 copies and actual DFlash2 attachment" {
@@ -111,6 +114,62 @@ test "lfm3 refusal: the XPU open refuses the block FP8 export by name, before th
     const o: @import("engine_api").Open = .{ .dir = dir, .model_type = "lfm3", .context = 4096 };
     try std.testing.expect((try @import("xpu.zig").open(a, std.testing.allocator, io, o, &problem)) == null);
     try std.testing.expectEqualStrings(cfg.config.servedProblem(error.Lfm3Fp8BlockNotOnXpu).?, problem);
+}
+
+test "inkling2 refusal: the XPU open refuses Inkling 2 Mini by name, before the driver or any weight" {
+    const std = @import("std");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = @import("inkling2_xpu");
+    // config.json alone and no Level Zero here: an open that went on would fail at the driver with another problem
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg.fixtures.mini });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var problem: []const u8 = "";
+    const o: @import("engine_api").Open = .{ .dir = dir, .model_type = cfg.model_type, .context = 4096 };
+    try std.testing.expect((try @import("xpu.zig").open(a, std.testing.allocator, io, o, &problem)) == null);
+    try std.testing.expectEqualStrings(try cfg.refusal(a, cfg.fixtures.mini), problem);
+    try std.testing.expect(std.mem.indexOf(u8, problem, "not available yet") != null);
+    // a config the family refuses keeps its own reason, still ahead of the driver
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{" });
+    try std.testing.expect((try @import("xpu.zig").open(a, std.testing.allocator, io, o, &problem)) == null);
+    try std.testing.expectEqualStrings("inkling2_loop: config.json is not JSON", problem);
+    // no config.json at all: still a refusal that names the file
+    try tmp.dir.deleteFile(io, "config.json");
+    try std.testing.expect((try @import("xpu.zig").open(a, std.testing.allocator, io, o, &problem)) == null);
+    try std.testing.expect(std.mem.indexOf(u8, problem, "cannot read") != null);
+}
+
+test "inkling2 refusal: an allocation failure at any step still refuses, before the driver" {
+    const std = @import("std");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = @import("inkling2_xpu");
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg.fixtures.mini });
+    var dir_arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer dir_arena.deinit();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", dir_arena.allocator());
+    const o: @import("engine_api").Open = .{ .dir = dir, .model_type = cfg.model_type, .context = 4096 };
+    // no allocation succeeds: the fixed refusal
+    try std.testing.expectEqualStrings(cfg.unavailable, @import("xpu_inkling2.zig").refuse(std.testing.failing_allocator, io, o).?);
+    // the n-th allocation fails: the row's refusal is never null, and the open never returns an engine
+    var failed: usize = 0;
+    for (0..24) |n| {
+        var fail: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = n });
+        var arena: std.heap.ArenaAllocator = .init(fail.allocator());
+        defer arena.deinit();
+        try std.testing.expect(@import("xpu_inkling2.zig").refuse(arena.allocator(), io, o) != null);
+        var problem: []const u8 = "";
+        if (@import("xpu.zig").open(arena.allocator(), std.testing.allocator, io, o, &problem)) |opened| {
+            try std.testing.expect(opened == null);
+        } else |_| {}
+        if (fail.has_induced_failure) failed += 1;
+    }
+    try std.testing.expect(failed > 0);
 }
 
 test "draft sources: XPU verify gives each window row the logprob row of its own place in the block" {

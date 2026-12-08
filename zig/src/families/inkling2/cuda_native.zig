@@ -16,7 +16,7 @@ pub const formats: []const []const u8 = &.{ "modelopt-mixed", "tfq3", "tfq5" };
 pub const kept_view = @import("cuda_disk.zig").View(Owned);
 pub const default_context: i64 = 1_048_576;
 pub const max_segments: u32 = 1;
-pub const prompt_rows: u32 = engine.prompt_rows;
+pub const prompt_rows: u32 = engine.pass_rows;
 pub const window_rows: u32 = engine.window_rows;
 pub const explains_open = true;
 pub const takes_drafter = true;
@@ -140,6 +140,7 @@ pub const OpenedDrafter = struct {
     ctx: *anyopaque,
     close: *const fn (*anyopaque) void,
     reserve: *const fn (*anyopaque, u32) anyerror!void,
+    first_rows: bool = true, // DSpark's drafts are verified on the target backend, so its logprob rows stand
 };
 
 fn closeDrafter(ptr: *anyopaque) void {
@@ -207,7 +208,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
 
 test "Mini native registration and refusal wording are explicit" {
     try std.testing.expectEqualStrings("inkling2_loop", model_type);
-    try std.testing.expect(max_segments == 1 and prompt_rows == 2048 and window_rows == 16);
+    try std.testing.expect(max_segments == 1 and prompt_rows == 8192 and window_rows == 16);
     try std.testing.expectEqual(16, engine.max_slots); // the stream cap explain() names
     for ([_]anyerror{ error.Inkling2LoopOneRankOnly, error.Inkling2LoopTextOnly, error.Inkling2CapturedKernels, error.Inkling2TooManyStreams }) |err| {
         try std.testing.expect(explain(null, err) != null);

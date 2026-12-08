@@ -19,9 +19,12 @@ pub const Config = server.Config;
 
 test {
     _ = @import("cache_flush.zig");
+    _ = @import("qwen4_release_assets_test.zig");
+    _ = @import("qwen4_release_assets.zig");
     _ = @import("cli_video_test.zig");
     _ = @import("keyless_destructive_test.zig");
     _ = @import("drafter_test.zig");
+    _ = @import("fitq_drafter_test.zig");
     _ = @import("startup_receipt.zig");
     _ = @import("kimi_prompt_test.zig");
     _ = @import("kimi_text_test.zig");
@@ -54,6 +57,7 @@ test {
     _ = @import("unread_test.zig");
     _ = @import("drain_test.zig");
     _ = @import("keepalive_test.zig");
+    _ = @import("keepalive_delta.zig");
     _ = @import("request_deadline_test.zig");
     _ = @import("request_deadline_http_test.zig");
     _ = @import("gpu_turn.zig");
@@ -80,6 +84,9 @@ test {
     _ = @import("recipient_reply_test.zig");
     _ = @import("recipient_cut_test.zig");
     _ = @import("tool_parse.zig");
+    _ = @import("tool_protocol_security_test.zig");
+    _ = @import("tool_parse_bounds_test.zig");
+    _ = @import("tool_json_close.zig");
     _ = @import("tool_lfm2.zig");
     _ = @import("tool_lfm2_stream_test.zig");
     _ = @import("tool_minimax.zig");
@@ -89,6 +96,7 @@ test {
     _ = @import("tool_grammar_lfm2.zig");
     _ = @import("tool_grammar_lfm2_test.zig");
     _ = @import("tool_required_test.zig");
+    _ = @import("drafted_grammar_fuzz_test.zig");
     _ = @import("tool_choice_early_test.zig");
     _ = @import("tool_think_test.zig");
     _ = @import("structure_field_test.zig");
@@ -127,6 +135,11 @@ test {
     _ = @import("request_limits_test.zig");
     _ = @import("speech.zig");
     _ = @import("images_generations.zig");
+    _ = @import("video_jobs.zig");
+    _ = @import("videos_generations.zig");
+    if (comptime @import("builtin").os.tag != .windows) _ = @import("videos_generations_test.zig"); // over a Unix socket pair
+    _ = @import("video_jobs_test.zig"); // the same fake engine, no sockets
+    if (comptime @import("builtin").os.tag != .windows) _ = @import("videos_auth_test.zig"); // real auth over sockets
     if (comptime @import("builtin").os.tag != .windows) _ = @import("images_batch_test.zig"); // uses a socketpair test
     if (comptime @import("builtin").os.tag != .windows) _ = @import("images_progress_test.zig"); // the same
     if (comptime @import("builtin").os.tag != .windows) _ = @import("images_sequence_progress_test.zig"); // the same
@@ -399,6 +412,9 @@ test {
 test {
     _ = @import("models_idle_audit_test.zig");
     _ = @import("stop_bytes_test.zig");
+    _ = @import("http_body_oom_test.zig");
+    _ = @import("slide_graph_lease_test.zig");
+    _ = @import("audit_api_regressions_test.zig");
     _ = @import("penalty_request_test.zig");
     _ = @import("choices_test.zig");
     _ = @import("cors_test.zig");
@@ -462,4 +478,5 @@ test {
 
 test {
     _ = @import("slide_usage_live_test.zig");
+    _ = @import("copy_codec.zig");
 }

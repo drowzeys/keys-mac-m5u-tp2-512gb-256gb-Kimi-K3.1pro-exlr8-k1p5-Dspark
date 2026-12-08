@@ -2,7 +2,7 @@
 const std = @import("std");
 const api = @import("engine_api");
 const core = @import("core");
-const snaps = @import("cuda_snaps.zig");
+const snaps = @import("snap_rules.zig"); // not cuda_snaps.zig: its tests reach the CUDA families
 const radix = api.prompt_radix;
 const kv = core.kv_pool;
 const hooks = core.kv_prompts;
@@ -116,7 +116,7 @@ pub const Adapter = struct {
         const ids = try identities(x.gpa, q.images);
         defer x.gpa.free(ids);
         const p = try x.store.begin(x.gpa, query(q, ids), history_len, shared, owner, adopt);
-        return .{ .from = p.from, .marks = p.marks };
+        return .{ .from = p.from, .marks = p.marks, .why = p.why };
     }
 
     fn keep(ctx: *anyopaque, q: hooks.Query, at: u32, owner: *anyopaque, mine: []const u32, path: []u32) usize {

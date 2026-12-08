@@ -1,6 +1,7 @@
 // The contract's planted-controls image (fatbin_contract_controls): the shared controls, then each family's own.
 
 #include "contract_controls.cu"
+#include "contract_prompt16_controls.cuh"
 #include "contract_js_controls.cuh"
 #include "contract_dense_controls.cuh"
 #include "contract_lfm3_controls.cuh"
@@ -21,3 +22,4 @@
 #include "contract_mhc_controls.cuh"
 #include "contract_hy4_mla_paged_controls.cuh"
 #include "contract_hy4_index_paged_controls.cuh"
+#include "contract_inkling2_controls.cuh"

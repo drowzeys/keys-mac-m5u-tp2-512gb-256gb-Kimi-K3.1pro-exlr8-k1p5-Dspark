@@ -27,6 +27,7 @@ pub const Buffer = struct {
     coherent: bool = false,
     host_cached: bool = false,
     external_host: bool = false,
+    alloc_bytes: usize = 0,
 
     pub fn slice(self: Buffer, comptime T: type, count: usize) []T {
         return @as([*]T, @ptrCast(@alignCast(self.ptr.?)))[0..count];
@@ -87,6 +88,7 @@ pub const DeviceCaps = struct {
     has_ext_mem_win32: bool = false,
     has_wmma_fp16_f32: bool = false,
     has_wmma_fp16_f16: bool = false,
+    has_wmma_bf16_f32: bool = false,
     has_wmma_i8_i32: bool = false,
     has_bf16: bool = false,
     has_sparse_buffers: bool = false,
@@ -189,6 +191,7 @@ pub const Context = struct {
     constants_bump: usize = 0,
     staging_buf: ?Buffer = null,
     mem_props: vk.VkPhysicalDeviceMemoryProperties = .{},
+    device_bytes_allocated: u64 = 0,
     non_coherent_atom_size: u64 = 64,
     has_sync2: bool = false,
     has_host_query_reset: bool = false,
@@ -320,6 +323,8 @@ pub const Context = struct {
 
     pub const beginCommandBuffer = @import("gpu_context_commands.zig").Methods.beginCommandBuffer;
 
+    pub const primeCommandPool = @import("gpu_context_commands.zig").Methods.primeCommandPool;
+
     pub const waitIdle = @import("gpu_context_commands.zig").Methods.waitIdle;
 
     pub const recordTimestamp = @import("gpu_context_commands.zig").Methods.recordTimestamp;
@@ -337,4 +342,5 @@ pub const Encoder = @import("gpu_commands.zig").Encoder;
 
 test {
     _ = @import("gpu_test.zig");
+    _ = @import("gpu_prime_test.zig");
 }

@@ -1,4 +1,4 @@
-//! The CUDA contract's family sets, Clef's joint schema head and ZONOS3's kernels.
+//! The CUDA contract's family sets, Clef's joint schema head, ZONOS3's kernels and the opt-in TFQ3 MMA MoE.
 const std = @import("std");
 const cuda = @import("cuda");
 const check = @import("check.zig");
@@ -23,6 +23,7 @@ pub const Sets = struct {
     ernie5_5_inv_rope: *@import("contract_ernie5_5_inv_rope.zig").Set,
     ernie5_5_out_gate: *@import("contract_ernie5_5_out_gate.zig").Set,
     ernie5_5_moe: *@import("contract_ernie5_5_moe.zig").Set,
+    gigachat4_norm: *@import("contract_gigachat4_norm.zig").Set,
     pocket: *@import("contract_pocket.zig").Set,
     minimax: *@import("contract_minimax.zig").Set,
     inkling2: *@import("contract_inkling2.zig").Set,
@@ -34,6 +35,7 @@ pub const Sets = struct {
     grouped: *Grouped,
     flashnext: *@import("contract_flashnext_more.zig").Set,
     exl3: *@import("contract_exl3.zig").Set,
+    tfq5: *@import("contract_tfq5.zig").Set,
     shared_down: *SharedDown,
     many: *Many,
     prompt: *Prompt,
@@ -55,6 +57,7 @@ pub const Sets = struct {
     ripple: *@import("contract_ricursive_tp2.zig").Set,
     ripple_draft: *@import("contract_ricursive_tp2_draft.zig").Set,
     sparse_rows: *@import("contract_sparse_rows.zig").Set,
+    tfq3_mma: *@import("contract_tfq3_mma.zig").Set,
 
     /// Each set's kernels appended to `list`, in this order.
     pub fn init(gpu: check.Gpu, s: cuda.Stream, a: std.mem.Allocator, list: *std.ArrayList(g.Kernel), affine4: *cuda.qlinear.Affine4Kernels, cap: u32) !Sets {
@@ -82,6 +85,8 @@ pub const Sets = struct {
         errdefer ernie5_5_out_gate.deinit();
         const ernie5_5_moe = try @import("contract_ernie5_5_moe.zig").Set.init(gpu, s, a, list);
         errdefer ernie5_5_moe.deinit();
+        const gigachat4_norm = try @import("contract_gigachat4_norm.zig").Set.init(gpu, s, a, list);
+        errdefer gigachat4_norm.deinit();
         const pocket = try @import("contract_pocket.zig").Set.init(gpu, s, a, list);
         errdefer pocket.deinit();
         const minimax = try @import("contract_minimax.zig").Set.init(gpu, s, a, list);
@@ -112,6 +117,8 @@ pub const Sets = struct {
             gpu.gpa.destroy(exl3);
         }
         try exl3.add(gpu, s, list);
+        const tfq5 = try @import("contract_tfq5.zig").Set.init(gpu, s, a, list);
+        errdefer tfq5.deinit();
         const many = try gpu.gpa.create(Many);
         errdefer gpu.gpa.destroy(many);
         many.* = .{ .gpu = gpu, .lane = &modelopt.lane, .stream = s };
@@ -168,6 +175,8 @@ pub const Sets = struct {
         const ripple_draft = try @import("contract_ricursive_tp2_draft.zig").Set.init(gpu, s, a, list);
         errdefer ripple_draft.deinit();
         const sparse_rows = try @import("contract_sparse_rows.zig").Set.init(gpu, s, a, list);
+        errdefer sparse_rows.deinit();
+        const tfq3_mma = try @import("contract_tfq3_mma.zig").Set.init(gpu, s, a, list);
         return .{
             .gpa = gpu.gpa,
             .bf16_experts = bf16_experts,
@@ -182,6 +191,7 @@ pub const Sets = struct {
             .ernie5_5_inv_rope = ernie5_5_inv_rope,
             .ernie5_5_out_gate = ernie5_5_out_gate,
             .ernie5_5_moe = ernie5_5_moe,
+            .gigachat4_norm = gigachat4_norm,
             .pocket = pocket,
             .minimax = minimax,
             .inkling2 = inkling2,
@@ -193,6 +203,7 @@ pub const Sets = struct {
             .grouped = grouped,
             .flashnext = flashnext,
             .exl3 = exl3,
+            .tfq5 = tfq5,
             .shared_down = shared_down,
             .many = many,
             .prompt = prompt,
@@ -214,10 +225,12 @@ pub const Sets = struct {
             .ripple = ripple,
             .ripple_draft = ripple_draft,
             .sparse_rows = sparse_rows,
+            .tfq3_mma = tfq3_mma,
         };
     }
 
     pub fn deinit(sets: Sets) void {
+        sets.tfq3_mma.deinit();
         sets.sparse_rows.deinit();
         sets.hy4_mla_paged.deinit();
         sets.hy4_index_paged.deinit();
@@ -240,6 +253,7 @@ pub const Sets = struct {
         sets.shared_down.deinit();
         sets.many.deinit();
         sets.gpa.destroy(sets.many);
+        sets.tfq5.deinit();
         sets.exl3.deinit();
         sets.gpa.destroy(sets.exl3);
         sets.flashnext.deinit();
@@ -263,6 +277,7 @@ pub const Sets = struct {
         sets.ernie5_5_hca.deinit();
         sets.ernie5_5_mhc.deinit();
         sets.nvfp4_round.deinit();
+        sets.gigachat4_norm.deinit();
         sets.bf16_experts.deinit();
         sets.mxfp4_experts.deinit();
     }

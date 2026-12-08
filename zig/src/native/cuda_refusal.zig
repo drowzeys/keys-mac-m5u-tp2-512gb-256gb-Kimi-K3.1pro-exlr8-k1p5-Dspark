@@ -129,8 +129,9 @@ pub fn place(comptime F: type, a: std.mem.Allocator, o: api.Open) !?[]const u8 {
     return null;
 }
 
-/// A family takes --drafter only if it says so, and --learn-conversations only as Nemotron, GLM or a kept_disk family.
+/// --drafter only if `F` says so, --learn-conversations only as Nemotron, GLM or kept_disk; null: `o` may open `F`.
 pub fn family(comptime F: type, o: api.Open) ?[]const u8 {
+    if (o.variant != null and !(@hasDecl(F, "Options") and @hasField(F.Options, "variant"))) return "--variant selects a Qwen4 EXLR8 manifest; this CUDA family has no native variant selector";
     if (comptime @hasDecl(F, "kvHostRefusal")) if (F.kvHostRefusal(o)) |why| return why;
     if (qwen35Tp(F, o)) |why| return why; // ahead of every flag's own refusal: no rank of this family serves yet
     if (o.vision != null and !(@hasDecl(F, "Options") and @hasField(F.Options, "vision")))
@@ -140,10 +141,10 @@ pub fn family(comptime F: type, o: api.Open) ?[]const u8 {
     // ahead of the drafter's and --learn-conversations' refusals (--spill-gib sets that flag), on a line of its own
     if (o.spill == .evicted and F != nemotron.native and @import("cuda_disk.zig").keptDisk(F) == null) return "--spill-gib keeps evicted states on disk for Nemotron, the Qwen hybrids, Flash Next, Gemma 4, Dory and Spark2.5 only on CUDA: serve this model without it";
     // GLM's disk store writes every rank's part between passes and stages nothing at eviction (cuda_glm_disk.attach)
-    if (@import("cuda_glm_disk.zig").serves(F) and (o.spill != .off or o.keep != null)) {
+    if (@import("cuda_glm_disk.zig").serves(F) and o.spill != .off) {
         const name = if (F == @import("glm_cuda").native_dsa) "full GLM-5.3" else "GLM-5.3-Flash";
-        return std.fmt.comptimePrint("--spill-gib and --checkpoint-slots: {s} on CUDA keeps states on disk " ++
-            "with --learn-conversations alone; serve it without them", .{name});
+        return std.fmt.comptimePrint("--spill-gib: {s} on CUDA keeps states on disk " ++
+            "with --learn-conversations alone; serve it without it", .{name});
     }
     // a live-half keep holds one KDA half, and GLM's disk image holds both (cuda_disk_image.zig)
     if (F == @import("glm_cuda").native and o.learn_conversations and @import("glm_cuda").snapshots.layout.liveHalfEnabled())
@@ -159,6 +160,10 @@ pub fn family(comptime F: type, o: api.Open) ?[]const u8 {
     if (o.loops != null and (F == qwen35.native or F == qwen35.native_moe)) return "--loops: this Qwen checkpoint has no recurrent loop";
     if (o.loops != null and !(@hasDecl(F, "Options") and @hasField(F.Options, "loops"))) return "--loops sets a looped model's recurrent passes (Dory's): this CUDA family has none; serve without it";
     if ((o.prompt_cache_gib orelse 0) > 0 and @import("cuda_kv_pool.zig").keepsNoPrompts(F)) return no_prompts;
+    if (o.loop_adapter != null and !(@hasDecl(F, "Options") and @hasField(F.Options, "loop_adapter"))) return "--loop-adapter loads a Looped Qwen3.8-Flash-Next overlay: this CUDA family is not Flash Next; serve without it";
+    if (o.loop_passes != null and o.loop_adapter == null) return "--loop-passes sets --loop-adapter's passes: name the adapter too, or serve without it";
+    // the prompt cache keeps the extra passes' slots (cuda_snap.zig Extra); their disk images do not exist yet
+    if (o.loop_adapter != null and (o.loop_passes orelse 2) > 1 and o.learn_conversations) return "--loop-adapter at two passes or more keeps its prompt states in memory only: serve without --learn-conversations";
     return null;
 }
 
@@ -361,6 +366,13 @@ test "a family with no head of its own words its --drafter refusal" {
     try std.testing.expectEqualStrings("--drafter: none yet", family(Headless, .{ .dir = "d", .model_type = "m", .drafter = "x" }) orelse "");
 }
 
+test "--loop-adapter keeps the prompt cache at any passes; disk states only at one pass" {
+    const F = @import("flashnext").native;
+    for ([_]?u32{ null, 1, 2, 3 }) |t| try std.testing.expect(family(F, .{ .dir = "d", .model_type = "qwen4_exp", .loop_adapter = "a", .loop_passes = t, .prompt_cache_gib = 4 }) == null);
+    try std.testing.expect(family(F, .{ .dir = "d", .model_type = "qwen4_exp", .loop_adapter = "a", .loop_passes = 1, .learn_conversations = true }) == null);
+    for ([_]?u32{ null, 2 }) |t| try std.testing.expectStringStartsWith(family(F, .{ .dir = "d", .model_type = "qwen4_exp", .loop_adapter = "a", .loop_passes = t, .learn_conversations = true }) orelse "", "--loop-adapter at two passes");
+}
+
 test "--learn-conversations opens Nemotron, GLM-5.3-Flash and a family whose states declare a disk image, no other" {
     const Other = struct {};
     const Imaged = struct {
@@ -446,7 +458,7 @@ test "CUDA prompt cache admission: a promptless family accepts null and zero and
     try std.testing.expect(family(@import("lfm2_moe_cuda").native, .{ .dir = "d", .model_type = "lfm2_moe", .prompt_cache_gib = 4 }) == null);
 }
 
-test "--spill-gib and --checkpoint-slots open the families with a disk image; GLM and the rest refuse them by name" {
+test "--spill-gib and --checkpoint-slots open the families with a disk image; GLM takes slots, the rest refuse them by name" {
     const spilled: api.Open = .{ .dir = "d", .model_type = "m", .learn = "/s", .learn_conversations = true, .spill = .evicted, .keep = 2 };
     try std.testing.expect(backend(spilled) == null);
     try std.testing.expect(family(nemotron.native, spilled) == null);
@@ -457,9 +469,8 @@ test "--spill-gib and --checkpoint-slots open the families with a disk image; GL
     try std.testing.expectStringStartsWith(family(glm, spilled) orelse "", "--spill-gib keeps evicted states");
     const finish: api.Open = .{ .dir = "d", .model_type = "glm5_next", .learn = "/s", .learn_conversations = true, .spill = .finish };
     const slots: api.Open = .{ .dir = "d", .model_type = "glm5_next", .learn = "/s", .learn_conversations = true, .keep = 2 };
-    const flash = "--spill-gib and --checkpoint-slots: GLM-5.3-Flash ";
-    try std.testing.expectStringStartsWith(family(glm, finish) orelse "", flash);
-    try std.testing.expectStringStartsWith(family(glm, slots) orelse "", flash);
+    try std.testing.expectStringStartsWith(family(glm, finish) orelse "", "--spill-gib: GLM-5.3-Flash ");
+    try std.testing.expect(family(glm, slots) == null); // slots bounds the RAM entries beside the store
     try std.testing.expect(family(glm, .{ .dir = "d", .model_type = "glm5_next", .learn = "/s", .learn_conversations = true }) == null);
     const full = @import("glm_cuda").native_dsa; // the same store, named apart from Flash
     try std.testing.expectStringStartsWith(family(full, spilled) orelse "", "--spill-gib keeps evicted states");
@@ -474,9 +485,9 @@ test "--spill-gib and --checkpoint-slots open the families with a disk image; GL
     var full_slots = full_open;
     full_slots.keep = 2;
     const named = family(full, full_finish) orelse "";
-    try std.testing.expectStringStartsWith(named, "--spill-gib and --checkpoint-slots: full GLM-5.3 ");
+    try std.testing.expectStringStartsWith(named, "--spill-gib: full GLM-5.3 ");
     try std.testing.expect(std.mem.indexOf(u8, named, "Flash") == null);
-    try std.testing.expectEqualStrings(named, family(full, full_slots) orelse "");
+    try std.testing.expect(family(full, full_slots) == null);
     try std.testing.expect(family(full, full_open) == null);
     const Other = struct {};
     try std.testing.expectStringStartsWith(family(Other, spilled) orelse "", "--spill-gib keeps evicted states");

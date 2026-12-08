@@ -19,11 +19,17 @@ pub fn Ops(comptime G: type) type {
         problem: *cfg.Problem,
         hidden: ?Tensor = null,
         layer_mark: usize = 0,
+        head_rows: arena_.HeadRows = .all,
         trace: ?@import("node_trace.zig").Sink(B) = null,
         trace_layer: ?usize = null,
         trace_scope: []const u8 = "",
         profile: ?*Profile = null,
         part: Group = .hc_attention,
+        boundary: graph.Boundary = .attention,
+        taps: ?Taps = null,
+        finished: usize = 0,
+        /// A drafter's tapped layers: tap L is layer L's output, the mix entering layer L + 1, kept as it is made.
+        pub const Taps = struct { ptr: *anyopaque, layers: []const u32, keep: *const fn (*anyopaque, usize, Tensor) anyerror!void };
         fn note(o: *Self, layer: ?usize, scope: []const u8, node: []const u8, x: Tensor) !void {
             const sink = o.trace orelse return;
             var buffer: [192]u8 = undefined;
@@ -44,21 +50,53 @@ pub fn Ops(comptime G: type) type {
         fn take(o: *Self, rows: usize, width: usize) !Tensor {
             return o.scratch.take(rows, width, .bf16);
         }
+        /// Past `G.projection_rows` rows, row slices: each row has its own kernel blocks (grid y), so slices are exact.
         pub fn project(o: *Self, matrix: Model.Matrix, x: Tensor) !Tensor {
-            if (x.width != matrix.params.k or x.kind != .bf16) return error.Qwen4ProjectionShape;
+            if (x.rows == 0 or x.width != matrix.params.k or x.kind != .bf16) return o.refuse(matrix, x);
             const y = try o.take(x.rows, @intCast(matrix.params.n));
-            try o.gpu.project(matrix, x, y);
+            const most: usize = if (@hasDecl(G, "projection_rows")) G.projection_rows else x.rows;
+            if (x.rows <= most) {
+                try o.gpu.project(matrix, x, y);
+                return y;
+            }
+            var from: usize = 0;
+            while (from < x.rows) : (from += most) {
+                const rows = @min(most, x.rows - from);
+                try o.gpu.project(matrix, try x.subRows(from, rows), try y.subRows(from, rows));
+            }
             return y;
+        }
+        /// A shape no projection takes, named in the problem and the log instead of a bare kernel error.
+        fn refuse(o: *Self, matrix: Model.Matrix, x: Tensor) error{Qwen4ProjectionShape} {
+            var w: std.Io.Writer = .fixed(&o.problem.bytes);
+            w.print("projection of {d} rows x {d} ({s}) into weight {d}x{d}", .{ x.rows, x.width, @tagName(x.kind), matrix.params.n, matrix.params.k }) catch {};
+            o.problem.len = w.end;
+            std.log.warn("Qwen4: refused a {s}", .{o.problem.name()});
+            return error.Qwen4ProjectionShape;
         }
         pub fn embed(o: *Self, tokens: []const u32, hidden: usize, streams: usize) !Tensor {
             try o.at(.embed);
             const h = try o.take(tokens.len, hidden * streams);
-            const row = try o.host.alloc(u16, hidden);
-            defer o.host.free(row);
-            for (tokens, 0..) |token, r| {
-                try o.model.weights.lookup(o.model.embedding, token, row, o.problem);
-                for (0..streams) |s| try o.scratch.backend.write(h.buffer, h.offset + (r * streams + s) * hidden * 2, std.mem.sliceAsBytes(row));
+            if (o.model.weights.input.buffer) |table| {
+                const bytes = try std.math.mul(usize, hidden, 2);
+                for (tokens, 0..) |token, r| {
+                    if (token >= o.model.c.vocab) return error.TokenOutOfRange;
+                    for (0..streams) |s| try o.scratch.backend.copy(h.buffer, h.offset + (r * streams + s) * bytes, table, token * bytes, bytes);
+                }
+                try o.note(null, "", "embed", h);
+                o.hidden = h;
+                o.layer_mark = o.scratch.used;
+                return h;
             }
+            // Every stream's copy of every row goes up in one staged write.
+            const rows = try o.host.alloc(u16, try std.math.mul(usize, tokens.len, try std.math.mul(usize, streams, hidden)));
+            defer o.host.free(rows);
+            for (tokens, 0..) |token, r| {
+                const first = rows[r * streams * hidden ..][0..hidden];
+                try o.model.weights.lookup(o.model.embedding, token, first, o.problem);
+                for (1..streams) |s| @memcpy(rows[(r * streams + s) * hidden ..][0..hidden], first);
+            }
+            try o.scratch.backend.write(h.buffer, h.offset, std.mem.sliceAsBytes(rows));
             try o.note(null, "", "embed", h);
             o.hidden = h;
             o.layer_mark = o.scratch.used;
@@ -79,6 +117,7 @@ pub fn Ops(comptime G: type) type {
                 .readout => .readout,
             };
             try o.at(o.part);
+            o.boundary = b;
             const sums = try o.scratch.take(h.rows, h.width / 256, .f32);
             const out = try o.take(h.rows, h.width);
             try o.gpu.hcNorm(o.hc(layer, b).norm, h, sums, out, eps);
@@ -118,7 +157,18 @@ pub fn Ops(comptime G: type) type {
             const sums = try o.scratch.take(up.rows, o.model.c.hidden / 32, .f32);
             try o.gpu.hcMix(up, normed, out, sums);
             try o.note(o.trace_layer, o.trace_scope, "mix", out);
+            if (o.taps) |taps| if (o.entered()) |layer| {
+                for (taps.layers, 0..) |tapped, k| if (tapped + 1 == layer) try taps.keep(taps.ptr, k, out);
+            };
             return out;
+        }
+        /// The layer this boundary's mix enters: an attention's own, the readout's one past the last (an MLP's: none).
+        fn entered(o: *const Self) ?usize {
+            return switch (o.boundary) {
+                .attention => o.trace_layer,
+                .readout => o.model.c.layers,
+                .mlp => null,
+            };
         }
         pub fn writeback(o: *Self, h: Tensor, branch: Tensor, injection: Tensor) !Tensor {
             // The residual is the only live input after its boundary, so this is the declared exact in-place view.
@@ -150,6 +200,17 @@ pub fn Ops(comptime G: type) type {
             var width: usize = 0;
             for (matrices) |m| width = try std.math.add(usize, width, @intCast(m.params.n));
             const out = try o.take(x.rows, width);
+            // One row's columns are contiguous, so on Metal and CUDA each product is written into its own slice.
+            if (x.rows == 1 and G.kind != .vulkan) {
+                var col: usize = 0;
+                for (matrices) |m| {
+                    if (x.width != m.params.k or x.kind != .bf16) return error.Qwen4ProjectionShape;
+                    const n: usize = @intCast(m.params.n);
+                    try o.gpu.project(m, x, .{ .buffer = out.buffer, .offset = out.offset + col * 2, .rows = 1, .width = n, .kind = .bf16 });
+                    col += n;
+                }
+                return out;
+            }
             const mark = o.scratch.used;
             var col: usize = 0;
             for (matrices) |m| {
@@ -161,54 +222,63 @@ pub fn Ops(comptime G: type) type {
             return out;
         }
         pub fn delta(o: *Self, layer: usize, state: anytype, x: Tensor) !Tensor {
-            const w = switch (o.model.layers[layer].mixer) {
+            return o.deltaAt(layer, layer, state, x);
+        }
+        pub fn deltaAt(o: *Self, phys_layer: usize, state_slot: usize, state: anytype, x: Tensor) !Tensor {
+            const w = switch (o.model.layers[phys_layer].mixer) {
                 .linear => |w| w,
                 else => return error.Qwen4LayerKind,
             };
             try o.at(.gdn);
             const input = try o.pack(x, &.{ w.qkv, w.z, w.b, w.a });
-            try o.note(layer, "linear_attn", "projections", input);
+            try o.note(phys_layer, "linear_attn", "projections", input);
             const out = try o.take(x.rows, o.model.c.valueWidth());
             const sums = try o.scratch.take(x.rows, o.model.c.valueWidth() / 32, .f32);
             if (@hasDecl(@TypeOf(state.*), "segments")) {
                 var off: usize = 0;
                 for (state.segments()) |seg| {
                     const n = seg.tokens.len;
-                    try o.gpu.delta(w, seg.state, layer, try input.subRows(off, n), try out.subRows(off, n), try sums.subRows(off, n));
+                    try o.gpu.delta(w, seg.state, state_slot, try input.subRows(off, n), try out.subRows(off, n), try sums.subRows(off, n));
                     off += n;
                 }
-            } else try o.gpu.delta(w, state, layer, input, out, sums);
-            try state.captured(layer);
-            try o.note(layer, "linear_attn", "gated", out);
+            } else try o.gpu.delta(w, state, state_slot, input, out, sums);
+            try state.captured(state_slot);
+            try o.note(phys_layer, "linear_attn", "gated", out);
             const y = try o.project(w.out, out);
-            try o.note(layer, "linear_attn", "output", y);
+            try o.note(phys_layer, "linear_attn", "output", y);
             return y;
         }
         pub fn indexed(o: *Self, layer: usize, state: anytype, x: Tensor) !Tensor {
-            const w = switch (o.model.layers[layer].mixer) {
+            return o.indexedAt(layer, layer, state, x);
+        }
+        pub fn indexedAt(o: *Self, phys_layer: usize, state_slot: usize, state: anytype, x: Tensor) !Tensor {
+            const w = switch (o.model.layers[phys_layer].mixer) {
                 .indexed => |w| w,
                 else => return error.Qwen4LayerKind,
             };
             try o.at(.qsa);
             const input = try o.pack(x, &.{ w.q, w.k, w.v, w.index });
-            try o.note(layer, "self_attn", "projections", input);
+            try o.note(phys_layer, "self_attn", "projections", input);
             const out = try o.take(x.rows, o.model.c.heads * o.model.c.head_dim);
             if (@hasDecl(@TypeOf(state.*), "segments")) {
                 var off: usize = 0;
                 for (state.segments()) |seg| {
                     const n = seg.tokens.len;
-                    try o.gpu.indexed(o.scratch, w, seg.state, layer, try input.subRows(off, n), try out.subRows(off, n));
+                    try o.gpu.indexed(o.scratch, w, seg.state, state_slot, try input.subRows(off, n), try out.subRows(off, n));
                     off += n;
                 }
-            } else try o.gpu.indexed(o.scratch, w, state, layer, input, out);
-            try state.captured(layer);
-            try o.note(layer, "self_attn", "gated", out);
+            } else try o.gpu.indexed(o.scratch, w, state, state_slot, input, out);
+            try state.captured(state_slot);
+            try o.note(phys_layer, "self_attn", "gated", out);
             const y = try o.project(w.out, out);
-            try o.note(layer, "self_attn", "output", y);
+            try o.note(phys_layer, "self_attn", "output", y);
             return y;
         }
         pub fn ple(o: *Self, layer: usize, state: anytype, tokens: []const u32, h: Tensor) !Tensor {
-            const w = o.model.layers[layer].ple orelse return error.Qwen4PleMissing;
+            return o.pleAt(layer, layer, state, tokens, h);
+        }
+        pub fn pleAt(o: *Self, phys_layer: usize, state_slot: usize, state: anytype, tokens: []const u32, h: Tensor) !Tensor {
+            const w = o.model.layers[phys_layer].ple orelse return error.Qwen4PleMissing;
             try o.at(.ple);
             const c = o.model.c;
             const embedding = try o.take(tokens.len, c.ple_dim);
@@ -219,9 +289,9 @@ pub fn Ops(comptime G: type) type {
                     off += seg.tokens.len;
                 }
             } else try o.lexicalRows(w, state.history(), tokens, embedding, 0);
-            try o.note(layer, "ple", "embedding", embedding);
+            try o.note(phys_layer, "ple", "embedding", embedding);
             const projections = try o.pack(embedding, &.{ w.key, w.value });
-            try o.note(layer, "ple", "projections", projections);
+            try o.note(phys_layer, "ple", "projections", projections);
             const gated = try o.take(h.rows, h.width);
             const normed = try o.take(h.rows, h.width);
             const tail_rows = (c.ple_conv - 1) * c.ngram;
@@ -230,42 +300,42 @@ pub fn Ops(comptime G: type) type {
                 for (state.segments()) |seg| {
                     const n = seg.tokens.len;
                     const cin = try o.take(tail_rows + n, h.width);
-                    try o.gpu.ple(o.scratch, w, seg.state, layer, try projections.subRows(off, n), try h.subRows(off, n), try gated.subRows(off, n), try normed.subRows(off, n), cin);
+                    try o.gpu.ple(o.scratch, w, seg.state, state_slot, try projections.subRows(off, n), try h.subRows(off, n), try gated.subRows(off, n), try normed.subRows(off, n), cin);
                     off += n;
                 }
             } else {
                 const cin = try o.take(tail_rows + h.rows, h.width);
-                try o.gpu.ple(o.scratch, w, state, layer, projections, h, gated, normed, cin);
+                try o.gpu.ple(o.scratch, w, state, state_slot, projections, h, gated, normed, cin);
             }
-            try o.note(layer, "ple", "gated", gated);
-            try o.note(layer, "ple", "normed", normed);
-            try o.note(layer, "ple", "residual", h);
+            try o.note(phys_layer, "ple", "gated", gated);
+            try o.note(phys_layer, "ple", "normed", normed);
+            try o.note(phys_layer, "ple", "residual", h);
             return h;
         }
+        /// One window's rows into `embedding`, written once; TF_PLE_READAHEAD advises their pages first.
         fn lexicalRows(o: *Self, w: Model.Ple, history: []const u32, tokens: []const u32, embedding: Tensor, offset: usize) !void {
             const c = o.model.c;
-            const heads = (c.ngram - 1) * c.ngram_heads;
-            const width = c.ple_dim / heads;
-            const ids = try o.host.alloc(usize, heads);
-            defer o.host.free(ids);
-            const tail = try o.host.alloc(u32, c.ngram - 1);
-            defer o.host.free(tail);
-            @memset(tail, @intCast(c.ple_eos));
-            const kept = @min(tail.len, history.len);
-            @memcpy(tail[tail.len - kept ..], history[history.len - kept ..]);
-            const row = try o.host.alloc(u16, try std.math.mul(usize, tokens.len, c.ple_dim));
-            defer o.host.free(row);
-            for (tokens, 0..) |token, r| {
-                try w.policy.step(tail, token, ids);
-                for (ids, 0..) |id, j| {
-                    try o.model.weights.lookup(w.table, id, row[r * c.ple_dim + j * width ..][0..width], o.problem);
-                }
-            }
-            try o.scratch.backend.write(embedding.buffer, embedding.offset + offset * c.ple_dim * 2, std.mem.sliceAsBytes(row));
+            const width = c.ple_dim / ((c.ngram - 1) * c.ngram_heads);
+            const segment = try o.host.alloc(u16, try std.math.mul(usize, tokens.len, c.ple_dim));
+            defer o.host.free(segment);
+            const sink: Staged = .{ .segment = segment, .dim = c.ple_dim, .width = width };
+            const ahead = @hasField(G, "ple_readahead") and o.gpu.ple_readahead;
+            try @import("ple_rows.zig").stage(o.host, o.model.weights, w.table, w.policy, @intCast(c.ple_eos), history, tokens, width, o.problem, sink, if (ahead) .{} else null);
+            try o.scratch.backend.write(embedding.buffer, embedding.offset + offset * c.ple_dim * 2, std.mem.sliceAsBytes(segment));
         }
+        /// Copies each (token, head) row into the window's host segment; lexicalRows writes the segment once.
+        const Staged = struct {
+            segment: []u16,
+            dim: usize,
+            width: usize,
+            pub fn put(s: Staged, r: usize, j: usize, row: []const u16) !void {
+                @memcpy(s.segment[r * s.dim + j * s.width ..][0..s.width], row);
+            }
+        };
         pub fn head(o: *Self, x: Tensor) !Tensor {
             try o.at(.head);
-            const y = try o.project(o.model.head, x);
+            const rows = try o.head_rows.range(x.rows);
+            const y = try o.project(o.model.head, try x.subRows(rows.start, rows.count));
             try o.note(null, "", "head", y);
             return y;
         }
@@ -307,6 +377,9 @@ pub fn Ops(comptime G: type) type {
             const live = o.hidden orelse return error.Qwen4ResidualMissing;
             if (h.offset != live.offset or h.width != live.width or h.rows != live.rows) return error.Qwen4ResidualMoved;
             try o.scratch.rewind(o.layer_mark);
+            o.finished += 1;
+            // A commit every few layers starts the device while later layers encode; the profile makes its own splits.
+            if (comptime @hasDecl(G, "flush_every")) if (o.profile == null and o.finished % G.flush_every == 0) try o.gpu.flush();
         }
     };
 }

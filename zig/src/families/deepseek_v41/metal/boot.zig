@@ -16,6 +16,7 @@ const vw = @import("vision_weights.zig");
 const pool = @import("pool.zig");
 const pool_bufs = @import("pool_bufs.zig");
 const kv = @import("kv.zig");
+const admission = @import("load_admission.zig");
 
 const Config = host.config.Config;
 const eh = host.engram_host;
@@ -84,6 +85,7 @@ pub const Boot = struct {
 
     /// The checkpoint in `dir` loaded and served by a `serve.Metal` (the caller's `serve_lanes.Served` closes it).
     pub fn open(a: Allocator, io: std.Io, dir: []const u8, o: Options) !*serve.Metal {
+        try environment.checkScope(.dsv41, environment.Process{});
         const b = try a.create(Boot);
         errdefer a.destroy(b);
         b.a = a;
@@ -96,6 +98,10 @@ pub const Boot = struct {
         const c = &b.c;
         const blocks = try blocksOf(c.dspark_block);
         c.dspark_block = blocks.wide;
+        admission.checkDrafts(c, o.drafts) catch |err| {
+            std.log.err("dsv41 metal: DSpark drafts run on the release's FP8 blocks only; serve an EXL3 pack with --no-drafts", .{});
+            return err;
+        };
         const context: u32 = @intCast(@min(o.context orelse 262144, c.rope.max_positions));
         var why: []const u8 = pool.name;
         var why_buf: [320]u8 = undefined;
@@ -130,7 +136,8 @@ pub const Boot = struct {
         const seats = pool.seatWords(&seat_buf, o.slots, limit, ps, pool_bufs.bytesPerBlock(c));
         std.log.info("dsv41 metal: {d} layers, {d} shards ({d} MiB mapped, {d} MiB copied), {s}, DSpark {s}", .{ c.layers, r.shards, r.shard_bytes >> 20, r.arena_bytes >> 20, seats, if (b.ds != null) "on" else "off" });
         const env: target_.Env = .{ .device = b.device, .queue = b.queue, .c = c, .p = &b.p, .tables = &b.tables, .s = &b.s, .model = b.w.view(), .lookup = lookup, .vision = if (b.vw) |*w| .{ .kit = &b.kit.?, .w = w } else null };
-        return serve.Metal.open(a, .{ .env = env, .top = &b.w.top, .dspark = if (b.ds) |*w| w else null, .owner = .{ .ctx = b, .close = close }, .resident = if (b.w.resident) |*wr| wr else null, .images = if (b.vw != null) .{ .io = io, .tokens = o.image_tokens, .count = o.max_images } else null }, .{ .slots = o.slots, .limit = limit, .drafts = o.drafts, .cache_bytes = o.cache_bytes, .steps = o.steps, .decode_share = o.decode_share, .gpu_chain = try environment.read(bool, "TF_DSV41_MARKOV_GPU", true), .narrow = blocks.narrow, .round_prof = o.round_prof, .pool = ps, .identity = try identity(a, io, dir, b.device, b.ds != null) });
+        const markov_topk = try environment.read(u32, "TF_DSV41_MARKOV_TOPK", 64);
+        return serve.Metal.open(a, .{ .env = env, .top = &b.w.top, .dspark = if (b.ds) |*w| w else null, .owner = .{ .ctx = b, .close = close }, .resident = if (b.w.resident) |*wr| wr else null, .images = if (b.vw != null) .{ .io = io, .tokens = o.image_tokens, .count = o.max_images } else null }, .{ .slots = o.slots, .limit = limit, .drafts = o.drafts, .cache_bytes = o.cache_bytes, .steps = o.steps, .decode_share = o.decode_share, .gpu_chain = try environment.read(bool, "TF_DSV41_MARKOV_GPU", true), .narrow = blocks.narrow, .round_prof = o.round_prof, .pool = ps, .markov_topk = markov_topk, .identity = try identity(a, io, dir, b.device, b.ds != null) });
     }
 
     /// The tower's kernels and weights, and each layer's image routing bias attached to the backbone's layers.

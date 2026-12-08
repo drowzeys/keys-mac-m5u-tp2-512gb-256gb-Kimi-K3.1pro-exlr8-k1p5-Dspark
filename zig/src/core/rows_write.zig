@@ -8,6 +8,7 @@ const chain = @import("rows_chain.zig");
 const sync = @import("rows_write_sync.zig");
 pub const io = @import("rows_io.zig");
 pub const slice = @import("rows_slice.zig");
+const pin = @import("rows_pin.zig");
 const Rows = store.Rows;
 pub const Want = sync.Want;
 pub const Queued = sync.Queued;
@@ -38,13 +39,18 @@ pub fn imageNoted(s: *const pc.Store, tokens: []const u32) bool {
 }
 
 pub fn queued(r: *Rows, e: *pc.Entry, starts: []const u32) void {
+    queuedGen(r, e, starts, 0);
+}
+
+/// Queue a newly kept entry under request generation `request_gen`; transient families stage only admitted keeps.
+pub fn queuedGen(r: *Rows, e: *pc.Entry, starts: []const u32, request_gen: u64) void {
     if (r.stopped) return;
     if (e.image_frame != 0 or e.images.len != 0 or !@import("cache_images.zig").diskSafe(e.tokens)) {
         if (!e.image_noted) pc.note("imprint: {d} tokens kept RAM-only (ImageConversation); image states are not written to disk", .{e.at});
         e.image_noted = true;
         return;
     }
-    sync.queued(r, e, starts);
+    if (sync.queuedGen(r, e, starts, request_gen) == .held) return;
     if (r.img.transient) |mutable| if (mutable(r.family.ptr, e.saved)) preserve(r, e, true);
 }
 
@@ -96,11 +102,14 @@ pub fn evicted(r: *Rows, e: *pc.Entry) void {
         return;
     };
     if (r.spill == .off) return;
+    if (r.cadence.policy.enabled()) r.cadence.promoteForSpill(r, e);
     preserve(r, e, false);
 }
 
 /// Borrowed rows stay live while a keep waits; an eviction still cannot wait for a permit.
 fn preserve(r: *Rows, e: *pc.Entry, borrowed: bool) void {
+    pin.pinEntry(e);
+    defer pin.unpinEntry(e);
     if (r.stopped) return;
     if (r.sync_writes) return sync.preserve(r, e);
     reap(r);
@@ -170,6 +179,7 @@ pub fn stop(r: *Rows, deadline: i128) void {
     if (r.fetch) |f| f.stopAt(deadline);
     if (r.stopped) return;
     r.stopped = true;
+    r.cadence.clearDeferred(r.gpa);
     fence(r);
     if (r.worker) |w| {
         var jobs: [io.max_jobs]?*io.Job = undefined;
@@ -200,23 +210,40 @@ pub fn drain(r: *Rows, deadline: i128) usize {
         }
         r.flush_clock = r.clock;
     }
-    if (r.sync_writes) return sync.drain(r, deadline);
-    while (pending(r) and nowNs() < deadline) {
-        if (r.sliced.active != null) {
-            if (!stepBudget(r, @min(slice.idle_slice_ns, @max(0, deadline - nowNs())))) io.nap();
-            continue;
+    if (r.sync_writes) {
+        var left: usize = 0;
+        var pass: u8 = 0;
+        while (pass < 2) : (pass += 1) {
+            if (r.cadence.policy.enabled() and !r.stopped) r.cadence.flushTips(r);
+            left = sync.drain(r, deadline);
+            if (left > 0 or !r.cadence.policy.enabled() or r.stopped or r.cadence.deferred.items.len == 0 or nowNs() >= deadline) break;
         }
-        if (r.flush_clock != null) {
-            reap(r);
-            if (nowNs() >= deadline) break;
-            if (r.worker) |w| if (w.pending() > 0) {
-                io.nap();
-                continue;
-            };
-        }
-        if (!stepBudget(r, @min(slice.idle_slice_ns, @max(0, deadline - nowNs())))) io.nap();
+        return left;
     }
-    reap(r);
+    var pass: u8 = 0;
+    while (pass < 2) : (pass += 1) {
+        if (r.cadence.policy.enabled() and !r.stopped) {
+            reap(r);
+            r.cadence.flushTips(r);
+        }
+        while (pending(r) and nowNs() < deadline) {
+            if (r.sliced.active != null) {
+                if (!stepBudget(r, @min(slice.idle_slice_ns, @max(0, deadline - nowNs())))) io.nap();
+                continue;
+            }
+            if (r.flush_clock != null) {
+                reap(r);
+                if (nowNs() >= deadline) break;
+                if (r.worker) |w| if (w.pending() > 0) {
+                    io.nap();
+                    continue;
+                };
+            }
+            if (!stepBudget(r, @min(slice.idle_slice_ns, @max(0, deadline - nowNs())))) io.nap();
+        }
+        reap(r);
+        if (pending(r) or !r.cadence.policy.enabled() or r.stopped or r.cadence.deferred.items.len == 0 or nowNs() >= deadline) break;
+    }
     const left = r.queue.items.len + (if (r.worker) |w| w.pending() else @as(usize, 0));
     stop(r, deadline);
     if (left > 0) pc.note("imprint: the stop's deadline passed with {d} kept states unwritten", .{left});
@@ -336,6 +363,7 @@ fn stageSliced(r: *Rows, q: Queued) Stage {
                 r.sliced.waiting_slot = false;
                 r.sliced.waiting_used = 0;
             }
+            if (!q.waited) r.counts.waited += 1; // once a save: it waits off the decode loop for an earlier one
             r.queue.appendAssumeCapacity(.{ .entry = q.entry, .starts = q.starts, .waited = true });
             return .waiting;
         }
@@ -343,6 +371,7 @@ fn stageSliced(r: *Rows, q: Queued) Stage {
         if (err == error.GatherFailed or err == error.SnapshotGpuFailure) r.counts.failed += 1;
         return .done;
     };
+    if (r.sliced.active) |act| act.waited = q.waited;
     return .done;
 }
 
@@ -370,6 +399,7 @@ fn stage(r: *Rows, q: Queued, may_wait: bool, borrowed: bool) Stage {
             r.sliced.waiting_name = .{ .entry = q.entry, .name = j.name };
             r.sliced.waiting_slot = false;
             r.sliced.waiting_used = 0;
+            if (!q.waited) r.counts.waited += 1;
             r.queue.appendAssumeCapacity(.{ .entry = q.entry, .starts = q.starts, .waited = true });
             pc.note("imprint: {d} borrowed tokens: AlreadyWriting; waiting for the earlier write", .{at});
             return .waiting;
@@ -383,6 +413,7 @@ fn stage(r: *Rows, q: Queued, may_wait: bool, borrowed: bool) Stage {
             });
             queued_again = true;
             if (err == error.StagingBusy) r.waiting = q.entry;
+            if (err == error.StagingBusy and !q.waited) r.counts.waited += 1;
             r.queue.appendAssumeCapacity(.{ .entry = q.entry, .starts = q.starts, .waited = err == error.StagingBusy });
             return if (err == error.StagingBusy) .waiting else .oversized;
         }

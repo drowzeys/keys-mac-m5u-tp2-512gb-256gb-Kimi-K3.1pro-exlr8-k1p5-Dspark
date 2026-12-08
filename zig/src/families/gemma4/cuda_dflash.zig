@@ -10,7 +10,6 @@ const be = @import("cuda_backend.zig");
 const wts = @import("cuda_weights.zig");
 const snap = @import("cuda_snap.zig");
 const aw = @import("cuda_assistant_weights.zig");
-
 const dr = lanes.drafter;
 const Stream = lanes.Stream;
 const Affine4 = cuda.qlinear.Affine4;
@@ -207,7 +206,7 @@ pub const Drafter = struct {
         const kw = c.kv_heads * dim;
         const r = @max(rows_most, absorb_most);
         var inv: [dim / 2]f32 = undefined;
-        for (&inv, 0..) |*f, i| f.* = @floatCast(1.0 / std.math.pow(f64, c.theta, 2.0 * @as(f64, @floatFromInt(i)) / dim));
+        @import("rope_freq").selected(c.theta, dim, inv.len, .reciprocal_f64, @import("sys").environment.canonicalRope(), &inv);
         x.x = .{
             .inv = try x.alloc(dim / 2 * 4),
             .ids = try x.alloc(rows_most * 4),
@@ -471,6 +470,7 @@ pub const Drafter = struct {
         const tile: usize = switch (hd) {
             .a4 => x.k.affine.verifyRows(),
             .an => 16,
+            .x8, .bf => return error.DraftForAnotherTarget,
         };
         var at: usize = 0;
         while (at < rows) : (at += tile) {
@@ -481,6 +481,7 @@ pub const Drafter = struct {
             switch (hd) {
                 .a4 => |q| try x.k.affine.verify(x.s, xa, sa, q, oa, n),
                 .an => |q| try x.k.wide.decode(x.s, xa, sa, q, oa, n),
+                .x8, .bf => return error.DraftForAnotherTarget,
             }
         }
     }

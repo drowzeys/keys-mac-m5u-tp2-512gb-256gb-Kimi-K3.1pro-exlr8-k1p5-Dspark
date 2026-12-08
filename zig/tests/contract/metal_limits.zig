@@ -31,7 +31,10 @@ pub fn requireMapped(d: limits.MetalLaunch) !void {
 }
 /// Only launches the loader can build on this device enter the limits compiler; declarations are checked first.
 pub fn supported(device: mtl.Device, d: limits.MetalLaunch) bool {
+    if (std.mem.startsWith(u8, d.name, "metal inkling2 dspark_units ")) return device.tensorUnits();
     if (std.mem.eql(u8, d.name, "metal inkling2 vision ik2_gemm_bf16_nt_rows")) return !device.tensorUnits();
+    // Experts.load builds the block plan only without tensor units; its M5 NAX fallback keeps the batched kernels.
+    if (std.mem.startsWith(u8, d.name, "qwen4-native blocks ")) return !device.tensorUnits();
     if (std.mem.startsWith(u8, d.name, "q27 cache ")) return device.tensorUnits();
     if (std.mem.startsWith(u8, d.name, "qwen27 prompt ")) {
         const units = std.mem.indexOf(u8, d.name, " m5 ") != null or std.mem.indexOf(u8, d.name, " tensor ") != null;
@@ -57,6 +60,21 @@ fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comp
         if (!assemble) return undefined;
         const resolved = try @import("metal_q27_limits.zig").resolve(a, device, d.name, d.offline);
         return .{ .decl = d, .function = fun, .here = resolved.here, .pre_m5 = resolved.pre_m5 };
+    }
+    if (std.mem.startsWith(u8, d.name, "Gemma EXLR8 ")) {
+        if (!assemble) return undefined;
+        const text = if (std.mem.eql(u8, fun, "gemma_embed")) try tf.gemma4.kernels.glueSource(a, tf.gemma4.config.e4b, false, false, 16) else sources.gemma4_exlr8;
+        return .{ .decl = d, .function = fun, .here = text, .pre_m5 = text };
+    }
+    if (std.mem.startsWith(u8, d.name, "EXLR8 ")) {
+        if (!assemble) return undefined;
+        const prompt = std.mem.eql(u8, fun, "tf_exlr8_prompt") or std.mem.eql(u8, fun, "tf_exlr8_dense_prompt");
+        const dense = std.mem.startsWith(u8, fun, "tf_exlr8_dense");
+        const text = if (prompt) try std.mem.concat(a, u8, if (dense)
+            &.{ sources.core_exlr8_dense, sources.core_exlr8_dense_prompt }
+        else
+            &.{ sources.core_exlr8_projection, sources.core_exlr8_prompt }) else if (dense) sources.core_exlr8_dense else sources.core_exlr8_projection;
+        return .{ .decl = d, .function = fun, .here = if (prompt) try tf.frags.source(device, a, text) else text, .pre_m5 = if (prompt) try preM5(a, "", text) else text };
     }
     var text: []const u8 = undefined;
     var head: []const u8 = "";
@@ -151,14 +169,20 @@ fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comp
     }
     if (std.mem.startsWith(u8, d.name, "lfm3 ")) {
         if (!assemble) return undefined;
-        const lfm3_head = if (has(d.name, " range-skip ")) "#define L3_RANGE_SKIP_REPAIR 1\n" else if (has(d.name, " range-clear ")) "#define L3_RANGE_CLEAR_RISK 1\n" else if (has(d.name, " postnorm-bad ")) "#define L3_POSTNORM_SKIP_ROUND 1\n" else if (has(d.name, " conv-state-bad ")) "#define L3_CONV_BAD_STATE 1\n" else if (has(d.name, " segment-bad ")) "#define L3_SEGMENT_BAD_TAIL 1\n" else if (has(d.name, " qk-stream-bad ")) "#define L3_QK_BAD_STREAM 1\n" else if (has(d.name, " square-bad ")) "#define L3_SQUARE_ACC half\n" else if (has(d.name, " attention-bad ")) "#define L3_ATTN_ACC half\n" else "";
+        const lfm3_head = if (has(d.name, " range-skip ")) "#define L3_RANGE_SKIP_REPAIR 1\n" else if (has(d.name, " range-clear ")) "#define L3_RANGE_CLEAR_RISK 1\n" else if (has(d.name, " repair-bad-order ")) "#define L3_REPAIR_BAD_ORDER 1\n" else if (has(d.name, " postnorm-bad ")) "#define L3_POSTNORM_SKIP_ROUND 1\n" else if (has(d.name, " conv-state-bad ")) "#define L3_CONV_BAD_STATE 1\n" else if (has(d.name, " segment-bad ")) "#define L3_SEGMENT_BAD_TAIL 1\n" else if (has(d.name, " qk-stream-bad ")) "#define L3_QK_BAD_STREAM 1\n" else if (has(d.name, " square-bad ")) "#define L3_SQUARE_ACC half\n" else if (has(d.name, " attention-bad ")) "#define L3_ATTN_ACC half\n" else "";
         const body = try std.mem.concat(a, u8, &.{ lfm3_head, sources.lfm3, "\n", sources.lfm3_attention });
+        return .{ .decl = d, .function = fun, .here = body, .pre_m5 = body };
+    }
+    if (std.mem.startsWith(u8, d.name, "qwen4-dflash2 ")) {
+        if (!assemble) return undefined;
+        const body = @import("qwen4").family.metal_dflash2_kernels.source.text;
         return .{ .decl = d, .function = fun, .here = body, .pre_m5 = body };
     }
     if (std.mem.startsWith(u8, d.name, "qwen4-native ")) {
         if (!assemble) return undefined;
-        const body = try @import("qwen4").family.limits_sources.source(a, d.name);
-        return .{ .decl = d, .function = fun, .here = body, .pre_m5 = body };
+        const qwen4 = @import("qwen4").family.limits_sources;
+        const body = try qwen4.source(a, d.name);
+        return .{ .decl = d, .function = fun, .here = body, .pre_m5 = body, .language = qwen4.language(d.name) };
     }
     if (std.mem.startsWith(u8, d.name, "hc-pointwise ")) {
         if (!assemble) return undefined;
@@ -224,6 +248,7 @@ fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comp
     if (@import("metal_limits_inkling2_exl3.zig").tryResolve(Launch, d, fun, assemble)) |r| return r;
     if (try @import("metal_family_limits.zig").launchOf(a, device, d, fun, assemble)) |l| return l;
     if (try @import("metal_flashnext_35b_limits.zig").launchOf(a, device, d, fun, assemble)) |l| return l;
+    if (try @import("metal_flashnext_ane_limits.zig").launchOf(d, fun, assemble)) |l| return l;
     if (std.mem.startsWith(u8, fun, "tf_ctl_")) {
         if (!assemble) return undefined;
         text = sources.core_contract_controls;
@@ -377,7 +402,7 @@ fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comp
     } else if (has(d.name, "lane projection")) {
         if (!assemble) return undefined;
         const reg = has(d.name, " reg ");
-        const bits: u8 = if (has(d.name, "q5")) 5 else 6;
+        const bits: u8 = if (has(d.name, "q5")) 5 else if (has(d.name, "q8")) 8 else 6;
         const group: usize = if (reg) 64 else 32;
         const sk: usize = if (has(d.name, "sk8")) 8 else if (has(d.name, "sk4")) 4 else 1;
         const full = try tf.lane_projection.source(a, .{ .n = 2048, .k = 2048, .format = .{ .bits = bits, .group = group }, .sk = sk, .precompute_sums = reg, .reg = reg });

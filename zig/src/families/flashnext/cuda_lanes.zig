@@ -12,9 +12,10 @@ const ranks = @import("cuda_rank_engine.zig");
 const Glue = @import("cuda_glue.zig").Glue;
 const living = @import("living");
 const slide_mod = @import("cuda_slide.zig");
-const train = @import("cuda_train.zig");
 const bytes = @import("cuda_lanes_bytes.zig");
 const kvl = @import("cuda_kv_lanes.zig");
+const lane_costs = @import("cuda_lane_costs.zig");
+const pens = @import("cuda_penalties.zig");
 const be = lanes.backend;
 const ring = 1024;
 const round_streams = 32; // Streams a round takes at most (a round with more live streams takes them in turns).
@@ -34,6 +35,8 @@ pub fn Namespace(comptime Tri: type) type {
         /// The prompt cache's copies of a stream's state (cuda_snap.zig), called with `Loaded.target`.
         pub const snap_bytes = snaps.bytes;
         pub const snap_repeat_min: u32 = 16;
+        /// Any row's state is exact (cuda_lanes_snap.zig), so the proven message starts keep states by default.
+        pub const snap_message_starts: u8 = 4;
         pub const snap_intermediate = snap.ladder;
         pub const snap_save = snaps.save;
         pub const snap_restore = snaps.restore;
@@ -60,7 +63,7 @@ pub fn Namespace(comptime Tri: type) type {
             pub const min_prompt: u32 = 512;
         };
         pub const warm_quiet: u64 = 150 * std.time.ns_per_ms; // warm turns: a reply's background pass waits for quiet
-        pub const Options = struct { vision: ?@import("cuda_images.zig").Limits = null, context: usize, drafts: bool, segments: usize = 1, slide: bool = false, tp: usize = 1, rank: usize = 0, master: ?[]const u8 = null, master_port: u16 = 29551, one_stream: bool = false };
+        pub const Options = struct { vision: ?@import("cuda_images.zig").Limits = null, context: usize, drafts: bool, segments: usize = 1, slide: bool = false, tp: usize = 1, rank: usize = 0, master: ?[]const u8 = null, master_port: u16 = 29551, one_stream: bool = false, loop_adapter: ?[]const u8 = null, loop_passes: usize = 2 };
         /// Living Weights' learner (--slide): lessons put neurons in each layer's pocket beside its shared expert.
         pub const slide = slide_mod.Slide(Tri);
         /// The first file a lesson would rewrite through a link, or null: a teaching copy may hard-link the others.
@@ -94,6 +97,7 @@ pub fn Namespace(comptime Tri: type) type {
             follow: ?*const fn (*anyopaque) anyerror!void = null,
             /// TF_FLASHNEXT_KV_PAGES: the streams beside the first take pages of one pool (null: their own caches).
             layout: ?@import("core").kv_pool.Layout = null,
+            carved_bytes: u64 = 0, // TF_CUDA_CARVEOUT: the first window's bytes the carveout's planes hold
         };
         /// Device bytes of the checkpoint: the n-gram tables stay mapped, the MTP head counts; 0 if unread.
         pub fn deviceWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) u64 {
@@ -106,29 +110,24 @@ pub fn Namespace(comptime Tri: type) type {
         pub fn visionBytes(a: std.mem.Allocator, io: std.Io, dir: []const u8, rank: u32, world: u32) !u64 {
             return bytes.visionBytes(a, io, dir, rank, world);
         }
-
         pub fn healthy(ptr: *anyopaque) bool {
             if (of(ptr).ranks) |r| return r.healthy();
             return true;
         }
-
         pub fn benchmark(ptr: *anyopaque) struct { ranks: ?u32, group: ?[]const u8 } {
             const r = of(ptr).ranks;
             return .{ .ranks = if (r != null) 2 else 1, .group = if (r) |s| s.benchmark_group else null };
         }
-
         pub fn rankRoom(ptr: *anyopaque, local: u64) !u64 {
             if (of(ptr).ranks) |r| return r.room(local);
             return local;
         }
-
         /// A request this engine refuses, in words; with no engine (cuda.zig's open), a load it refuses.
         pub fn explain(ctx: ?*anyopaque, err: anyerror) ?[]const u8 {
             const words = @import("cuda_lanes_explain.zig");
             return if (ctx == null) words.open(err) else words.explain(err);
         }
         pub const explains_open = true;
-
         /// A stream's caches; with the head, its cache, a window's buffers and the drafts it holds for the next round.
         const Lane = struct {
             seq: prompt.Seq,
@@ -144,12 +143,10 @@ pub fn Namespace(comptime Tri: type) type {
             /// Kept states its current prompt chunk fills on the way, until the cache takes them
             prepared: [prompt.batch.max_marks]?*snap.Snap = .{ null, null },
         };
-
         const Parts = @import("cuda_lane_parts.zig").Parts;
         const seq_parts = @import("cuda_seq_parts.zig");
         const Ops = mtp.Ops(Tri);
         const snaps = @import("cuda_lanes_snap.zig").Snaps(Cuda);
-
         pub const Cuda = struct {
             gpa: std.mem.Allocator,
             context: usize,
@@ -159,6 +156,8 @@ pub fn Namespace(comptime Tri: type) type {
             vision: ?*@import("cuda_images.zig").Vision = null,
             ranks: ?*ranks.Session = null,
             head: ?*mtp.Head = null,
+            /// A load's timed lane prices (cuda_lane_costs.zig): windows, shared passes and a chained draft step.
+            prices: ?lane_costs.Costs = null,
             depth: usize = mtp.default_depth,
             depth_greedy: usize = mtp.default_depth_greedy,
             confidence: f64 = mtp.default_confidence,
@@ -175,6 +174,7 @@ pub fn Namespace(comptime Tri: type) type {
             /// --slide: the pocket's layout, from config.json at load.
             lay: living.Layout = undefined,
             kv: kvl.State = .{},
+            pens: pens.Rows = .{}, // presence and frequency penalties' device staging (cuda_penalties.zig)
 
             pub fn tri(self: *Cuda) Tri {
                 return .{ .set = if (self.set) |*x| x else null, .own = &self.glue, .s = self.stream };
@@ -222,28 +222,12 @@ pub fn Namespace(comptime Tri: type) type {
                     .first_masked = firstMaskedFn,
                 };
                 const ranked_table = comptime @import("cuda_score.zig").withoutScore(scoring_table);
-                return .{ .ptr = self, .warm_images = false, .proposal_head = if (self.head) |h| &h.service else null, .first_before_draft = mtp.firstEarly(), .vtable = if (self.ranks == null) &scoring_table else &ranked_table };
+                return .{ .ptr = self, .warm_images = false, .proposal_head = if (self.head) |h| &h.service else null, .first_before_draft = mtp.firstEarly(), .penalties = pens.offered(self.ranks != null), .vtable = if (self.ranks == null) &scoring_table else &ranked_table };
             }
 
             /// With the head: chains of up to 16 rows cut by its confidence, copies of up to the served window.
             pub fn facts(self: *const Cuda) lanes.Model {
-                const drafting = self.head != null;
-                return .{
-                    .exact_width = if (drafting) @intCast(mtp.window()) else 2,
-                    .first_copy_rows = if (drafting) mtp.max_chain + 1 else 0,
-                    .gpu_tokens = false,
-                    .mtp = drafting,
-                    .speculate = drafting,
-                    .speculate_early = false,
-                    .drafts = if (drafting) @intCast(@max(self.depth, self.depth_greedy)) else 0,
-                    .draft_probabilities = drafting,
-                    .streams_exact = true,
-                    .hidden_rows = true,
-                    .batch_rows = if (drafting) mtp.round_rows else round_streams,
-                    .max_streams = round_streams,
-                    // a shared round's streams draft in one head pass a step (lanes_draft.batched)
-                    .draft_streams = drafting and lanes_draft.batchHeads(),
-                };
+                return lane_costs.facts(self.head != null, lane_costs.pricesOn(), if (self.prices) |*p| p else null, self.depth, self.depth_greedy, lanes_draft.batchHeads());
             }
 
             fn take(self: *Cuda, token: u32) u64 {
@@ -260,15 +244,19 @@ pub fn Namespace(comptime Tri: type) type {
                 };
             }
 
-            /// The token after seq.logits' row at `position`, within `mask` if any: the draw serial decoding makes.
-            fn tokenAt(self: *Cuda, seq: *prompt.Seq, s: *lanes.Stream, position: u64, mask: []const u32) !u32 {
-                if (s.sampling == null and mask.len == 0) return prompt.argmax(seq.logits);
+            /// The token after seq.logits' row at `position`, after penalties and `mask` (`w`: a plain round's).
+            fn tokenAt(self: *Cuda, seq: *prompt.Seq, s: *lanes.Stream, position: u64, mask: []const u32, w: ?be.Window) !u32 {
+                const penalized = s.penalties.active();
+                if (s.sampling == null and mask.len == 0 and !penalized) return prompt.argmax(seq.logits);
                 const row = try self.gpa.alloc(u16, prompt.vocabulary);
                 defer self.gpa.free(row);
                 for (row, 0..) |*v, i| v.* = std.mem.readInt(u16, seq.logits[2 * i ..][0..2], .little);
+                if (penalized) try pens.lowerHostRow(self.gpa, s, position, w, row);
                 if (mask.len > 0) mtp.maskRow(row, mask);
                 return mtp.drawRow(self.gpa, row, null, position, s.sampling);
             }
+
+            pub const penalize = pens.round; // a verify group's penalized rows lowered before its draws
 
             pub fn lane(self: *Cuda, s: *lanes.Stream) !*Lane {
                 return self.lanes.getPtr(s) orelse return error.UnknownStream;
@@ -308,7 +296,10 @@ pub fn Namespace(comptime Tri: type) type {
                     l.part_draft = try Parts.take(&self.parts.drafts, self.engine.driver, mtp.Draft.partsBytes(self.head.?.ids.len, self.engine.chunk, self.engine.heads));
                     l.draft = try mtp.Draft.initParts(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads, l.part_draft.?);
                 } else if (drafting) l.draft = if (from == .pool) try self.kv.pool.?.draft(&l.seq, cap) else try mtp.Draft.init(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads);
-                if (l.draft) |*d| d.label = s.id;
+                if (l.draft) |*d| {
+                    d.label = s.id;
+                    if (self.engine.loop) |lp| try d.attachLoop(self.engine.driver, self.stream, lp);
+                }
                 s.cached = 0;
                 // one rank restores first so a kept state's images skip the tower; ranks send every image's rows unfed
                 if (self.ranks == null) try snaps.resumeKept(self, s, l, ids.len);
@@ -334,7 +325,9 @@ pub fn Namespace(comptime Tri: type) type {
                 defer snaps.dropPrepared(self, l);
                 const cut = snaps.cut(self, s, l, ids, at, @min(ids.len, at + rows), &marks);
                 const last = cut.stop == ids.len;
-                self.engine.ngram.warmAhead(ids, cut.stop, @min(ids.len, cut.stop + rows));
+                // Borrows immutable ids and post-init ngram readers until defer ahead.join() runs before return.
+                var ahead = self.engine.ngram.warmAsync(ids, cut.stop, @min(ids.len, cut.stop + rows));
+                defer ahead.join();
                 if (l.draft) |*d| {
                     try self.ops().prefillChunk(&l.seq, d, ids, at, cut.stop, marks);
                 } else if (self.ranks) |r| {
@@ -368,6 +361,7 @@ pub fn Namespace(comptime Tri: type) type {
             own.lanes.deinit(own.gpa);
             own.parts.deinit(own.gpa);
             own.engine.round_graph.clear();
+            own.pens.deinit(own.gpa);
             own.logits.free();
             if (own.head) |h| h.deinit();
             if (own.vision) |v| v.deinit();
@@ -420,7 +414,7 @@ pub fn Namespace(comptime Tri: type) type {
             const self = of(ptr);
             const l = try self.lane(s);
             if (l.filled != null or position != l.seq.fed) return error.PositionMismatch;
-            return self.take(try self.tokenAt(&l.seq, s, position, &.{}));
+            return self.take(try self.tokenAt(&l.seq, s, position, &.{}, null));
         }
 
         /// The first token drawn among `mask`'s allowed tokens (structured output), from the prompt's last row.
@@ -428,7 +422,7 @@ pub fn Namespace(comptime Tri: type) type {
             const self = of(ptr);
             const l = try self.lane(s);
             if (l.filled != null or position != l.seq.fed) return error.PositionMismatch;
-            return self.take(try self.tokenAt(&l.seq, s, position, mask));
+            return self.take(try self.tokenAt(&l.seq, s, position, mask, null));
         }
 
         fn queueFn(ptr: *anyopaque, s: *lanes.Stream, feed: be.Feed, position: u64) anyerror!u64 {
@@ -489,7 +483,7 @@ pub fn Namespace(comptime Tri: type) type {
                 const n = @min(round_streams, plain - at);
                 if (self.ranks) |r| try r.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr) else try self.engine.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr);
             }
-            for (seqs[0..plain], at_window[0..plain]) |q, wi| out[wi].sampled[0] = try self.tokenAt(q, windows[wi].stream, windows[wi].positions[0], windows[wi].masks);
+            for (seqs[0..plain], at_window[0..plain]) |q, wi| out[wi].sampled[0] = try self.tokenAt(q, windows[wi].stream, windows[wi].positions[0], windows[wi].masks, windows[wi]);
         }
 
         /// Each window keeps its first rows (a chain's prefix): the DeltaNet states replayed over them alone.
@@ -572,6 +566,7 @@ pub fn Namespace(comptime Tri: type) type {
             _ = @import("cuda_lanes_admission_test.zig").Cases(Cuda, Cuda.open, dropLane);
             _ = @import("cuda_score.zig").CapabilityCases(Cuda);
             _ = @import("cuda_lanes_vision_test.zig").Cases(@This());
+            _ = @import("cuda_lane_costs.zig");
         }
 
         test "a bad TF_FLASHNEXT_CHUNK, _CHUNK_SOLO or TF_FLASHNEXT_LOAD_THREADS is refused at load before the loader takes a stream, a module or a buffer" {

@@ -3,6 +3,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Config = @import("config.zig").Config;
 const depth = @import("depth.zig");
+const ctx = @import("ctx_bucket.zig");
 const accept = @import("accept.zig");
 const be = @import("backend.zig");
 const sm = @import("stream.zig");
@@ -48,12 +49,14 @@ pub const Engine = struct {
     late: @import("late_draft.zig").State = .{},
     alone: bool = true, // this step has one live stream: its copies may take their ramp
     lone_kept: [2][lone_costs.bands]?lone_costs.Kept = @splat(@splat(null)), // the newest lone calibrations, greedy then sampled, a band each
+    priced_states: std.AutoHashMapUnmanaged(*Stream, @import("window_price.zig").State) = .empty,
     steps: u64 = 0,
     grammar_round: @import("grammar_time.zig").Round = .{},
     grammar_workers: @import("grammar_parallel.zig").State = .{},
     arena: std.heap.ArenaAllocator, // a round's temporaries
     unread: std.ArrayList(Unread) = .empty, // queued draws the log reads at the step's end
     price_log: ?bool = null, // TF_SHARED_PRICE_LOG, read at the first priced shared round (lanes/price_log.zig)
+    preempt: @import("preempt.zig").State = .{},
     pub fn init(gpa: Allocator, cfg: *const Config, backend: be.Backend, clock: be.Clock) Engine {
         return .{
             .gpa = gpa,
@@ -84,6 +87,8 @@ pub const Engine = struct {
     }
 
     pub fn deinit(e: *Engine) void {
+        @import("window_price.zig").deinit(e);
+        e.preempt.deinit(e.gpa, e.backend);
         e.grammar_workers.deinit(e.gpa);
         e.live.deinit(e.gpa);
         e.unread.deinit(e.gpa);
@@ -123,6 +128,7 @@ pub const Engine = struct {
         const a = e.arena.allocator();
         try trail.event(e, &.{ f("ev", str("step")), f("index", int(e.steps)) });
         e.steps += 1;
+        try @import("preempt.zig").readmit(e);
         var live: std.ArrayList(*Stream) = .empty;
         for (e.live.items) |s| {
             if (!s.finished and !s.paused) try live.append(a, s);
@@ -149,8 +155,9 @@ pub const Engine = struct {
             try e.roundStreams(chosen);
         } else {
             for (live.items) |s| {
+                if (s.finished or s.paused) continue;
                 // logprobs and grammars take verify windows: rows' logits are read, or bits made, before a forward
-                const windowed = (e.cfg.family_mtp and s.drafts) or !e.cfg.pipelined or s.logprobs != null or s.grammar != null;
+                const windowed = (e.cfg.family_mtp and s.drafts) or !e.cfg.pipelined or s.logprobs != null or s.grammar != null or (s.drafts and s.draft_hint != null);
                 const r = if (windowed) try e.familyRound(s, null) else try e.pipelinedRound(s);
                 if (r.rows > 0) s.min_rows = if (s.min_rows == 0) r.rows else @min(s.min_rows, r.rows);
             }
@@ -205,6 +212,7 @@ pub const Engine = struct {
         const priced = s.priced;
         s.priced = null;
         const a = e.arena.allocator();
+        const round_ctx = ctx.ofStream(s);
         var plans = [_]Plan{try win.plan(e, s, copied)};
         if (plans[0].kind == .head and (e.cfg.node_probabilities or e.trim != null or lone_costs.enabled(e, plans[0]))) try win.allocate(e, &plans);
         try win.constrain(e, &plans[0]);
@@ -213,10 +221,11 @@ pub const Engine = struct {
         const windows = [_]be.Window{try win.build(e, plan, early)};
         const rows = windows[0].rows();
         var out = [_]be.Verified{.{ .sampled = try a.alloc(u32, rows), .drafts = try a.alloc(u32, rows - 1), .rows = if (s.logprobs != null) try a.alloc(LogRow, rows) else &.{} }};
-        if (!try @import("outgrown.zig").one(e.backend, s, &windows, &out)) return .{ .rows = 0, .keep = 0, .got = &.{} };
+        if (!try @import("outgrown.zig").one(e, s, plan, &windows, &out)) return .{ .rows = 0, .keep = 0, .got = &.{} };
         const tokens = try win.tokens(e, windows[0], out[0]);
         const parents = try win.rowParents(e, windows[0]);
         const o = try e.conclude(s, plan, out[0].sampled, out[0].rows, tokens, parents, windows[0].positions);
+        if (e.cfg.priced_windows) @import("window_price.zig").observe(e, s, rows - 1, o.path.len -| 1, o.cut == null);
         if (o.path.len < rows or plan.parents != null or e.backend.keep_full_lone) try e.backend.keep(&windows, &.{o.path});
         const held_levels = s.held_levels;
         const timed_copy = e.cfg.family_mtp and s.drafts and @import("lone_copy.zig").records(e, s, plan.kind);
@@ -234,7 +243,9 @@ pub const Engine = struct {
                 const ms = e.clock.elapsedMs(.cost);
                 const first = s.rounds == 1; // a stream's first round carries the prefill-to-decode switch
                 try trail.event(e, &.{ f("ev", str("cost")), f("stream", str(s.id)), f("drafts", int(rows - 1)), f("init", .{ .bool = first }), f("ms", ev.bits(ms)) });
-                try e.rule.observeCost(@intCast(rows - 1), ms, first, win.who(s));
+                var observed_who = lone_costs.marked(win.who(s), lone_costs.enabled(e, plan));
+                observed_who.ctx_bucket = round_ctx;
+                try e.rule.observeCost(@intCast(rows - 1), ms, first, observed_who);
                 lone_costs.observe(s, plan.cost_probe_rows, rows, ms);
             }
         }
@@ -252,7 +263,7 @@ pub const Engine = struct {
         if (e.cfg.timed and plan.kind == .head) {
             const ms = e.clock.elapsedMs(.overhead);
             try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(1)), f("rows", int(rows)), f("ms", ev.bits(ms)) });
-            try e.rule.observeOverhead(1, rows, ms, s.sampling != null, 0.0);
+            try e.rule.observeOverheadAt(1, round_ctx, rows, ms, s.sampling != null, 0.0);
         }
         if (e.backend.round_observer != null) e.backend.observed(&.{o.path});
         return .{ .rows = @intCast(rows), .keep = @intCast(o.path.len), .got = o.got };
@@ -286,7 +297,7 @@ pub const Engine = struct {
                 s.drafted += rows - 1;
                 s.accepted += kept;
                 // the proposal's own rows: the grammar's drafts after them are neither the proposer's nor the head's
-                const own_end = if (p.grammar_from > 0) p.grammar_from else rows;
+                const own_end = if (p.grammar_from > 0) p.grammar_from else if (p.hint_from > 0) p.hint_from else rows;
                 var own_kept: usize = 0;
                 for (path[1..]) |r| own_kept += @intFromBool(r < own_end);
                 const own: usize = own_end - 1;
@@ -307,6 +318,11 @@ pub const Engine = struct {
                 var kept_branch: u64 = 0; // the context's graft rows kept, then Recall's
                 var kept_recall: u64 = 0;
                 var recall_rows: u64 = 0;
+                if (p.hint_from > 0 and p.hint_from < rows) if (s.draft_hint) |h| {
+                    var hint_kept: usize = 0;
+                    for (path[1..]) |r| hint_kept += @intFromBool(r >= p.hint_from);
+                    h.observe(rows - p.hint_from, hint_kept);
+                };
                 if (p.branch_from > 0 and p.branch_from < rows) {
                     s.branch_rows += rows - p.branch_from;
                     for (@as(usize, p.branch_from)..rows) |r| recall_rows += @intFromBool(p.recallRow(r));
@@ -485,7 +501,7 @@ pub const Engine = struct {
     }
 
     /// Land the queued token without queuing another (a shared round is synchronous).
-    fn landInflight(e: *Engine, s: *Stream) !void {
+    pub fn landInflight(e: *Engine, s: *Stream) !void {
         var current: Feed = .{ .handle = s.inflight.? };
         s.inflight = null;
         if (try e.forcedNext(s)) |t| current = .{ .value = t };
@@ -531,6 +547,8 @@ pub const Engine = struct {
     }
 
     pub fn release(e: *Engine, s: *Stream) void {
+        @import("window_price.zig").release(e, s);
+        e.preempt.dropStream(e.backend, s);
         e.late.cancel(s);
         if (e.cfg.lone_cost_tile > 0) lone_costs.keep(e.gpa, lone_costs.slot(&e.lone_kept, s), s) catch {};
         if (e.cfg.copy_guard) @import("lone_copy.zig").keep(e, s);

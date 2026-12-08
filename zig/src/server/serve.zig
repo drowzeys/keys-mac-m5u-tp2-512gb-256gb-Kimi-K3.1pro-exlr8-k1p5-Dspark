@@ -149,7 +149,12 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     }
     validateEnvironment() catch return 1;
     log.setJson(args.log_json);
-    if (args.confidential) log.line("--confidential: prompt cache and checkpoint states are off", .{});
+    if (args.confidential) {
+        if (args.confidential_keep_seconds > 0)
+            log.line("--confidential: per-request memory keeps on, bounded by --confidential-keep-seconds; checkpoints stay off", .{})
+        else
+            log.line("--confidential: prompt cache and checkpoint states are off", .{});
+    }
     stop_requested.store(false, .release);
     stop_count.store(0, .release);
     stop_signal.store(0, .release);
@@ -234,6 +239,10 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         .use_drafts = !args.no_drafts,
         .vision_urls = args.vision_urls,
         .vision_pdf = args.vision_pdf,
+        .video_store_mib = args.video_store_mib,
+        .video_ttl_seconds = args.video_ttl_seconds,
+        .video_max_jobs = args.video_max_jobs,
+        .video_queue_depth = args.video_queue_depth,
         .seed_salt = salt,
         .silence_mid = args.silence.mid_seconds != null,
         .silence_guard = args.silence.enabled(),
@@ -242,6 +251,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         .prompt_seed = args.prompt_seed,
         .cache_salt_per_key = args.cache_salt_per_key,
         .sse_keepalive_s = keepalive_s,
+        .sse_keepalive_delta = if (env(s, "TF_SSE_KEEPALIVE_DELTA")) |v| std.mem.eql(u8, v, "1") else false,
         .request_log = env(s, "TENSORFOLD_REQUEST_LOG"),
         .request_log_replies = if (env(s, "TENSORFOLD_REQUEST_LOG_REPLIES")) |v| std.mem.eql(u8, v, "1") else false,
         .journal = journal,
@@ -261,6 +271,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         .cortheon_search_key = env(s, "BRAVE_SEARCH_API_KEY"),
         .saved_conversations = cli.savedConversations(args),
         .confidential = args.confidential,
+        .confidential_keep_seconds = @intCast(@max(args.confidential_keep_seconds, 0)),
         .handover = args.handover,
         .identity = s.identity,
         .environ = s.environ,
@@ -295,6 +306,10 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     }
     if (args.cache_salt_per_key and !srv.info.capability(.cache_salt)) {
         std.debug.print("tensorfold: --cache-salt-per-key is not supported by backend '{s}': its prompt cache does not key requests by salt\n", .{srv.backendName()});
+        return 2;
+    }
+    if (args.confidential_keep_seconds > 0 and !srv.info.capability(.confidential_keep)) {
+        std.debug.print("tensorfold: --confidential-keep-seconds is not supported by backend '{s}': its prompt cache keeps states with no deadline, wipe or per-key salt\n", .{srv.backendName()});
         return 2;
     }
     if (args.check_request) |path| return @import("request_check.zig").run(srv, a, io, path); // no socket
@@ -359,6 +374,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     const orphaned = ended.orphaned;
     if (ended.pair) |why| log.line("pair hold rank ended: {s}; stopping", .{why});
     if (orphaned) log.line("--listen-fd: the process that passed the socket exited; stopping without a drain", .{});
+    srv.video_jobs.stop(srv); // admission closed and workers joined before the engine drains or closes
     drain(srv, io, s.stop, if (orphaned or ended.pair != null) 0 else drain_s);
     if (journal) |j| j.stopped(); // a stop, not a crash: requests still open are not quarantined
     accept_stop.store(true, .release);

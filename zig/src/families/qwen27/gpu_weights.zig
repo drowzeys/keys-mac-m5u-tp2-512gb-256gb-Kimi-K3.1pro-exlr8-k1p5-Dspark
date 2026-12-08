@@ -31,6 +31,7 @@ pub const Weights = struct {
     physical_layers: []Layer = &.{},
     embed: projection.Triple,
     embed_bf16: ?Tensor = null,
+    exlr8: bool = false,
     norm: Tensor,
     head: Linear,
     /// The draft head, once loadMtp read it; embed and head stay the target's.
@@ -60,7 +61,7 @@ pub const Weights = struct {
 };
 
 fn uniform(p: Linear) bool {
-    return p.sn == null and p.bits == 4 and p.group == 64 and p.runs.len == 0;
+    return p.exlr8 == null and p.sn == null and p.bits == 4 and p.group == 64 and p.runs.len == 0;
 }
 
 /// Modules the graph reads only through repacked copies: their tensors stay in the files until load stages them.
@@ -511,7 +512,7 @@ pub fn laneOrder(a: std.mem.Allocator, device: mtl.Device, layers: []const Layer
     if (jobs.items.len > 0) try lane.regOrder(device, jobs.items);
 }
 
-/// 4-, 5-, and 6-bit g64 matrices take the reg kernel; other widths keep lane_projection.weight_layout.
+/// 4-, 5- and 6-bit g64 matrices take reg order here; 8-bit g64 took it at prepare; other widths keep weight_layout.
 fn regJobs(a: std.mem.Allocator, jobs: *std.ArrayList(lane.Order), p: Linear) std.mem.Allocator.Error!void {
     for (p.runs) |r| try regJobs(a, jobs, r.linear);
     const reg_bits = p.bits == 4 or p.bits == 5 or p.bits == 6;

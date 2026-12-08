@@ -161,10 +161,9 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     defer report.deinit();
     if (try refusals.startup(a, o, problem)) return null;
     if (@import("save_admission.zig").refused(io, o.dir, problem)) return null;
-    // a checkpoint that serves pictures rather than tokens: its model_index.json decides, before any family's flags
-    const moss_image = @import("moss_image_spec.zig").recognize(a, io, o.dir);
+    // a model_index.json decides before any family's flags: MOSS-Image serves, registered video classes refuse
     const targets: refusals.Targets = .{ .built_sm = cuda.kernels.built_sm, .sms = cuda.kernels.target_sms };
-    if (try refusals.sm110Startup(a, io, o, moss_image, targets, cuda_device.selectedCapability, problem)) return null;
+    const moss_image = (try @import("cuda_pipeline.zig").admit(a, io, o, targets, cuda_device.selectedCapability, problem)) orelse return null;
     if (moss_image) return @import("moss_image_host.zig").open(a, gpa, io, o, problem);
     if (refusals.backend(o)) |why| {
         problem.* = why;
@@ -192,6 +191,10 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
         problem.* = why;
         return null;
     }
+    if (o.slide and !@hasDecl(F, "slide")) { // before the window, which reads config.json
+        problem.* = try std.fmt.allocPrint(a, "--slide: {s} checkpoints do not learn on CUDA yet", .{o.model_type});
+        return null;
+    }
     // the window: a stretched rope's own ceiling (Qwen's YaRN), else a family's trained_context, else config.json's
     const own = if (comptime @hasDecl(F, "contextCeiling")) F.contextCeiling(a, io, o.dir, o.rope_yarn) catch |e| {
         problem.* = try std.fmt.allocPrint(a, "{s} ({s}): YaRN takes rope_type yarn, factor, original_max_position_embeddings and their product as max_position_embeddings, and --rope-yarn a factor from 1 matching it", .{ if (o.rope_yarn != null) "--rope-yarn" else "the checkpoint's rope scaling", @errorName(e) });
@@ -209,17 +212,13 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
         return null;
     };
     if (raised.window != null and window > own) std.log.info("{s}", .{try windows.pastTrained(a, window, own, raised.switch_name)});
-    if (o.slide) { // a family learns once its module declares `slide` (its learner), `learnModel` and `linked`
-        if (!@hasDecl(F, "slide")) {
-            problem.* = try std.fmt.allocPrint(a, "--slide: {s} checkpoints do not learn on CUDA yet", .{o.model_type});
-            return null;
-        }
+    if (o.slide) if (comptime @hasDecl(F, "slide")) { // a family learns once its module declares `slide` (its learner), `learnModel` and `linked`
         comptime if (!@hasDecl(F, "learnModel") or !@hasDecl(F, "linked")) @compileError(F.model_type ++ " declares slide without learnModel and linked");
         if (try slide_adapter.refusal(F, a, io, o.dir, "`cp -RL` (a copy that follows links)")) |why| {
             problem.* = why;
             return null;
         }
-    }
+    };
     const device = try setting(a, o.device, "TF_CUDA_DEVICE", 0, problem) orelse return null;
     const segments = try setting(a, o.segments, "TF_CUDA_SEGMENTS", 1, problem) orelse return null;
     if (segments < 1 or segments > F.max_segments) {
@@ -366,11 +365,11 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
         room = pr.bytes;
         low = try std.fmt.allocPrint(a, " on rank {d}, the smallest room of the ranks", .{pr.rank});
     };
-    const free = loaded.free_streams;
-    var counted = try @import("cuda_streams.zig").count(F, a, loaded, o, .{ .room = room, .model = model, .reserve = after.reserve, .low = low, .window = window, .stream_bytes = served.stream_bytes, .host_cache = host_cache, .host_budget = staging_budget, .share = share }, problem) orelse return null;
+    const streams_room = @import("cuda_kv_room.zig").streamsRoom(loaded, room); // and a first window's planes in a carveout
+    var counted = try @import("cuda_streams.zig").count(F, a, loaded, o, .{ .room = streams_room, .model = model, .reserve = after.reserve, .low = low, .window = window, .stream_bytes = served.stream_bytes, .host_cache = host_cache, .host_budget = staging_budget, .share = share }, problem) orelse return null;
     const streams = counted.streams;
-    const held = served.stream_bytes * (streams -| free);
-    const cache_room = @import("cuda_streams.zig").cacheRoom(room, served.stream_bytes, free, counted);
+    const held = served.stream_bytes * (streams -| loaded.free_streams);
+    const cache_room = @import("cuda_kv_room.zig").cacheRoom(loaded, room, served.stream_bytes, counted);
     const final_host_budget = if (host_cache and @hasDecl(F, "snap_save")) budget.hostCacheBytes(a, io, o.prompt_cache_gib, cache_room.room, cache_room.streams, after.unified) else 0;
     const layout = counted.layout;
     var paged = counted.paged;
@@ -387,7 +386,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
     h.* = .{ .gpa = gpa, .gpu = g, .family = loaded.ctx, .release = loaded.deinit, .inner = served.backend, .served = served, .vtable = undefined, .cfg = undefined, .clock = undefined, .core = undefined, .host = undefined, .lone = if (@hasField(L, "lone")) loaded.lone else null };
     h.readiness(F);
     h.kv_plan = counted.ledger; // a ledger's plan placed the cache already, beside --parallel full-window requests
-    const kept = if (host_cache) kv_pages.kept(F, loaded, paged, o, room, held, final_host_budget, true) else if (counted.ledger) |lp| lp.kept else kv_pages.kept(F, loaded, paged, o, room, held, 0, false);
+    const kept = if (host_cache) kv_pages.kept(F, loaded, paged, o, streams_room, held, final_host_budget, true) else if (counted.ledger) |lp| lp.kept else kv_pages.kept(F, loaded, paged, o, streams_room, held, 0, false);
     if (h.kv_plan) |*lp| lp.kept = kept;
     const cache = kept.copied;
     const cache_capacity = kv_pages.capacity(F, loaded, kept, @intCast(window));
@@ -462,7 +461,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
         std.log.info("recording each stream's rows under {s}/{s}", .{ dir, r.recorder.name });
     }
     errdefer if (h.recording) |r| r.free(gpa);
-    const admit: ?api.Admit = if (comptime !@hasDecl(F, "fits")) null else if (paged != null) .{ .ctx = loaded.ctx, .fits = F.fits } else null;
+    const admit: ?api.Admit = if (comptime !@hasDecl(F, "fits")) null else if (paged != null) .{ .ctx = loaded.ctx, .fits = F.fits, .need = if (comptime @hasDecl(F, "kvNeed")) F.kvNeed else null } else null;
     h.kv = kv_pages.watchOf(F, loaded, paged);
     h.kv_count = if (admit != null) kv_pages.ledgerPool(F, loaded) else null;
     const bench = if (@hasDecl(F, "benchmark")) F.benchmark(loaded.ctx) else api.Benchmark{ .ranks = 1 };
@@ -487,7 +486,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
         .logprobs = served.backend.vtable.first_row != null,
         .prompt_logprobs = served.backend.vtable.prompt_rows,
         .penalties = served.backend.penalties,
-        .structures = served.backend.vtable.first_masked != null,
+        .structures = if (comptime std.mem.eql(u8, F.model_type, "ricursive")) loaded.backend.vtable.first_masked != null else served.backend.vtable.first_masked != null,
         .vision = if (@hasField(@TypeOf(loaded), "vision")) vision_offer.offer(loaded.vision, o.vision) else null,
         .audio = if (@hasField(@TypeOf(loaded), "audio")) vision_offer.audio(loaded.audio) else null,
         .admit = admit,
@@ -516,6 +515,7 @@ test {
     _ = @import("cuda_family_info.zig");
     _ = @import("cuda_alias.zig");
     _ = @import("moss_image_host_test.zig");
+    _ = @import("cuda_pipeline_test.zig");
     _ = @import("draft_sources_cuda_test.zig");
     _ = @import("copy_drafts_nemotron_test.zig");
     _ = windows;
@@ -526,7 +526,6 @@ test {
     _ = snaps;
     _ = prompt_pages;
     _ = cuda_device; // the device and variable tests
-    _ = windows;
     _ = open_family;
 }
 
@@ -587,7 +586,6 @@ test "Save recovery: real native close drains the dense trainer before any child
 }
 test "slide admission: cuda refuses before checkpoint or device access" {
     try @import("slide_open_test.zig").omni(open);
-    try @import("slide_open_test.zig").check(open, "CUDA", &.{ "qwen4", "qwen4_text", "lfm2_vl", "glm5_next", "gemma4", "fish_omni", "qwen3" });
 }
 test "qwen3 on CUDA refuses the flags it does not serve by name, before any checkpoint or device access" {
     try @import("cuda_qwen3_test.zig").flags(open);
@@ -597,4 +595,5 @@ test "qwen3 on CUDA refuses the flags it does not serve by name, before any chec
 test {
     _ = @import("copy_drafts_cuda_test.zig");
     _ = cuda_families;
+    _ = @import("cuda_slide_audit_test.zig"); // every model type learns or refuses --slide by name
 }

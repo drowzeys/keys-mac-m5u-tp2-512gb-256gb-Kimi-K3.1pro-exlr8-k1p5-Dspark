@@ -15,10 +15,10 @@ const Env = struct {
         return null;
     }
 };
-
 test "environment: every strict reader refuses bad text before opening a model, naming value and accepted forms" {
     for (e.rules) |r| {
         try t.expectEqual(@as(?u64, null), try e.parse(r.name, null));
+        if (r.word_fallback != null) continue;
         const bad: []const []const u8 = if (r.kind == .path) &.{ "key\nfile", "key\x1b[2Kfile", "\x7f" } else if (r.kind == .names) &.{ "a,b,c", ",", "1\nwrong" } else if (e.isReal(r.kind)) &.{ "typo", "nan", "-inf", "1\nwrong" } else &.{ "typo", "-1", "18446744073709551616", "1\nwrong" };
         for (bad) |raw| {
             try t.expectError(error.InvalidEnvironment, e.parse(r.name, raw));
@@ -51,7 +51,6 @@ const CarveEnv = struct {
         return null;
     }
 };
-
 test "environment: the daemon's settings are skipped while the carveout is off or the card is the source, and refused by name otherwise" {
     const names = [_][]const u8{
         "TF_CUDA_CARVEOUT_SOURCE",
@@ -73,7 +72,6 @@ test "environment: the daemon's settings are skipped while the carveout is off o
         } else try t.expectEqual(@as(?[]const u8, null), card);
     }
 }
-
 test "environment: the DRM card's setting is read only when the carveout is on and the card is its source" {
     const bad: CarveEnv = .{ .name = "TF_DRM_CARD", .raw = "card\x1b", .carveout = "0" };
     try t.expectEqual(@as(?[]const u8, null), try e.refusal(a, bad, all));
@@ -90,7 +88,6 @@ test "environment: the DRM card's setting is read only when the carveout is on a
         try t.expect(std.mem.indexOf(u8, why, "TF_DRM_CARD") != null);
     }
 }
-
 test "environment: valid forms remain raw numbers before existing consumer clamps and defaults" {
     for (valid) |c| {
         try t.expectEqual(@as(?u64, c.n), try e.parse(c.name, c.raw));
@@ -100,7 +97,7 @@ test "environment: valid forms remain raw numbers before existing consumer clamp
     }
     for (e.rules) |r| {
         for ([_][]const u8{ "", " ", "\t \n" }) |raw| {
-            if (r.blank_default) try t.expectEqual(@as(?u64, null), try e.parse(r.name, raw)) else try t.expectError(error.InvalidEnvironment, e.parse(r.name, raw));
+            if (r.blank_default and (!r.empty_default_only or raw.len == 0)) try t.expectEqual(@as(?u64, null), try e.parse(r.name, raw)) else try t.expectError(error.InvalidEnvironment, e.parse(r.name, raw));
         }
         // own scope tests: deepseek_v41/env_validate_test.zig, glm/cuda_env_test.zig, environment_flashnext_test.zig
         if (r.scope == .dsv41 or r.scope == .glm or r.scope == .flashnext) continue;
@@ -111,7 +108,6 @@ test "environment: valid forms remain raw numbers before existing consumer clamp
         try t.expect(covered);
     }
 }
-
 test "environment: range, enum, whitespace and native prompt geometry refusals are explicit" {
     for ([_][2][]const u8{
         .{ "TENSORFOLD_MAX_PDF_PAGES", "0" },                     .{ "TENSORFOLD_PRESSURE_CACHE_PERCENT", "101" },
@@ -150,11 +146,12 @@ test "environment: range, enum, whitespace and native prompt geometry refusals a
         .{ "GLM_POOL_TOKENS", "2k" },                             .{ "GLM_POOL_TOKENS", "+2000000" },
         .{ "GLM_POOL_TOKENS", "-1" },                             .{ "GLM_POOL_TOKENS", "1e6" },
         .{ "GLM_POOL_TOKENS", "lots" },                           .{ "TF_MTP_BITS", "8" },
+        .{ "TF_DSV41_MARKOV_TOPK", "257" },                       .{ "TF_GLM_KV_SPLIT", "ON" },
+        .{ "TF_GLM_KV_SPLIT", "true" },
     }) |c| try t.expectError(error.InvalidEnvironment, e.parse(c[0], c[1]));
     try t.expectEqual(@as(?u64, null), try e.parse("TF_CUDA_DEVICE", "   "));
     try t.expectEqual(@as(?u64, 0), try e.parse("TF_Q27_COPY_ROWS", "+0"));
 }
-
 test "environment: a path setting keeps its text exactly, reads blank as unset and refuses control characters" {
     const name = "TENSORFOLD_TOOL_ID_KEY_FILE";
     try t.expectEqualStrings("relative/k ey", (try e.path(name, "relative/k ey")).?);
@@ -239,6 +236,18 @@ test "environment: word switches take 0 and 1 and the word forms in any case; ex
     try t.expectError(error.InvalidEnvironment, e.parse("TF_DSV41_KV_SPLIT", "true"));
 }
 
+test "environment: the host-wait switch is exact 0 or 1, refused by name when the CUDA backend starts" {
+    const name = "TF_CUDA_HOST_WFE";
+    for ([_][]const u8{ "true", "on", "yes", "01", " 1", "1 ", "2" }) |raw| {
+        try t.expectError(error.InvalidEnvironment, e.parse(name, raw));
+        const why = (try e.refusal(a, Env{ .name = name, .raw = raw }, .{ .cuda = true })).?;
+        defer a.free(why);
+        try t.expect(std.mem.indexOf(u8, why, name) != null);
+    }
+    try t.expect(!try e.value(bool, name, null, false));
+    try t.expect(!try e.value(bool, name, "0", false));
+    try t.expect(try e.value(bool, name, "1", false));
+}
 test "environment: the keep-others switch is exact 0 or 1, checked when the CUDA backend starts" {
     const name = "TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS";
     for ([_][]const u8{ "true", "on", "yes", "01", " 1", "1 ", "2" }) |raw| {
@@ -316,7 +325,7 @@ test "environment: a legacy alias is checked only while its canonical name is un
 }
 
 test "environment: the Metal Qwen and slide-learning switches take their forms, read blank as unset and name a refusal" {
-    const flags = [_][:0]const u8{ "GLM_ROUND_PROF", "TF_Q27_MTP_GPU_PICK", "TF_QWEN27_MESSAGE_STARTS", "TF_QWEN27_SLOT_RESUME", "TF_QWEN27_SHARED_PREFIX", "TF_QWEN27_METAL_KV_PAGES", "TF_QWEN27_JOIN", "TF_QWEN27_TIED_HEAD", "TF_QWEN35_METAL_KV_PAGES", "TF_INK2_PROF", "TF_INKLING2_DRAFT_HEAD_Q4", "TF_INKLING2_BATCH_RESET", "GLM_DRAFT_HEAD_Q4", "TF_SLIDE_TAKE_OUT_CHECK", "TF_SLIDE_TAP_CHECK", "TF_INKLING2_PREFILL_CHUNKS" };
+    const flags = [_][:0]const u8{ "GLM_ROUND_PROF", "TF_Q27_MTP_GPU_PICK", "TF_QWEN27_MESSAGE_STARTS", "TF_QWEN27_SLOT_RESUME", "TF_QWEN27_SHARED_PREFIX", "TF_QWEN27_METAL_KV_PAGES", "TF_QWEN27_JOIN", "TF_QWEN27_TIED_HEAD", "TF_QWEN35_METAL_KV_PAGES", "TF_INK2_PROF", "TF_INKLING2_DRAFT_HEAD_Q4", "TF_INKLING2_BATCH_RESET", "GLM_DRAFT_HEAD_Q4", "TF_SLIDE_TAKE_OUT_CHECK", "TF_SLIDE_TAP_CHECK", "TF_INKLING2_PREFILL_CHUNKS", "TF_INKLING2_FEWER_LAUNCHES" };
     for (flags) |name| {
         try t.expectEqual(@as(?u64, 0), try e.parse(name, "0"));
         try t.expectEqual(@as(?u64, 1), try e.parse(name, "1"));
@@ -341,6 +350,7 @@ test "environment: the Metal Qwen and slide-learning switches take their forms, 
     try t.expect(!(try e.value(bool, "TF_INKLING2_DRAFT_HEAD_Q4", null, false)) and !(try e.value(bool, "TF_INKLING2_DRAFT_HEAD_Q4", " ", false)) and !(try e.value(bool, "TF_INKLING2_DRAFT_HEAD_Q4", "0", false)) and try e.value(bool, "TF_INKLING2_DRAFT_HEAD_Q4", "1", false));
     try t.expect(!(try e.value(bool, "TF_INKLING2_BATCH_RESET", null, false)) and !(try e.value(bool, "TF_INKLING2_BATCH_RESET", " ", false)) and !(try e.value(bool, "TF_INKLING2_BATCH_RESET", "0", false)) and try e.value(bool, "TF_INKLING2_BATCH_RESET", "1", false));
     try t.expect(!(try e.value(bool, "TF_INK2_PROF", null, false)) and !(try e.value(bool, "TF_INK2_PROF", " ", false)) and !(try e.value(bool, "TF_INK2_PROF", "0", false)) and try e.value(bool, "TF_INK2_PROF", "1", false));
+    try t.expect(!(try e.value(bool, "TF_INKLING2_FEWER_LAUNCHES", null, false)) and !(try e.value(bool, "TF_INKLING2_FEWER_LAUNCHES", " ", false)) and !(try e.value(bool, "TF_INKLING2_FEWER_LAUNCHES", "0", false)) and try e.value(bool, "TF_INKLING2_FEWER_LAUNCHES", "1", false));
 }
 
 test "rank aliases name their flag and refuse from their retirement release" {
@@ -385,7 +395,7 @@ test "environment: TENSORFOLD_PARALLEL takes the flag over the setting, blank ke
 }
 
 test "environment: a malformed calibration setting stops a Metal start naming the setting, its text and the accepted forms" {
-    const metal: e.Flags = .{ .metal = true };
+    const metal: e.Flags = .{ .metal = true, .dsv41 = true };
     const bad = [_]struct { name: []const u8, raw: []const u8 }{
         .{ .name = "TF_DSV41_CALIB_BUDGET_MS", .raw = "abc" },
         .{ .name = "TF_DSV41_CALIB_BUDGET_MS", .raw = "600001" },
@@ -403,4 +413,10 @@ test "environment: a malformed calibration setting stops a Metal start naming th
         // a CUDA start does not check these rows: the engine's own reader refuses them when it measures
         try t.expect((try e.refusal(a, Env{ .name = c.name, .raw = c.raw }, .{ .cuda = true })) == null);
     }
+}
+test "environment: canonical RoPE is strictly default-off with an explicit 1 opt-in" {
+    for ([_]?[]const u8{ null, "", " ", "0" }) |raw|
+        try t.expect(!try e.value(bool, "TF_CANONICAL_ROPE", raw, false));
+    try t.expect(try e.value(bool, "TF_CANONICAL_ROPE", "1", false));
+    try t.expectError(error.InvalidEnvironment, e.value(bool, "TF_CANONICAL_ROPE", "true", false));
 }

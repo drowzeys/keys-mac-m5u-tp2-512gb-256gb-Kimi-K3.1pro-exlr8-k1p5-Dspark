@@ -5,7 +5,6 @@ const engine = @import("cuda_engine.zig");
 const follow = @import("cuda_follow.zig");
 const fw = @import("cuda_forward.zig");
 const dflash = @import("dflash.zig");
-const draw = @import("dflash_draw.zig");
 const sampler = @import("cuda_sampler.zig");
 const prompt_lp = @import("cuda_prompt_logprobs.zig");
 const share_mod = @import("cuda_share.zig");
@@ -36,7 +35,7 @@ pub const Lanes = struct {
     alone: bool = false, // each window in its own forward (TF_GLM_SHARED=0)
     mtp_confidence: ?f64 = null, // --mtp-confidence: the MTP head's chains stop where their chance falls under it
     copy_confidence: bool = false, // copy mode keeps head confidence in probabilities so target copies stay priced
-    costs: ?lane_costs.Table = null, // MTP's window and draft prices, timed at load (cuda_lane_costs)
+    costs: ?lane_costs.Table = null, // Target window and drafter prices, timed at load (cuda_lane_costs)
     shared: u64 = 0, // forwards that held several streams' windows (checks read it)
     lanes: std.AutoHashMapUnmanaged(*const lanes.Stream, Lane) = .empty,
     drawn: [ring]u32 = undefined,
@@ -97,11 +96,16 @@ pub const Lanes = struct {
 
     /// Round loop facts: copies up to max_rows, head chains to max_drafts, shared windows unless TF_GLM_SHARED=0.
     pub fn facts(self: *const Lanes) lanes.Model {
-        const drafting = self.x.e.mtp;
         const block = self.x.e.drafter != null;
-        const costs = if (block) null else if (self.costs) |*c| c else null;
+        const priced = block and self.x.e.m.priced_windows;
+        const drafting = self.x.e.mtp;
+        const costs = if (block and !priced) null else if (self.costs) |*c| c else null;
         const sharing = drafting and !self.alone;
         return .{
+            .priced_windows = priced,
+            .fixed_draft_block = priced,
+            .plain_guard = priced,
+            .lone_cost_tile = if (priced) 16 else 0,
             .allocate_shared_drafts = drafting and !block, // cut chances would price a block's stream at none
             .exact_width = if (drafting) max_rows else 1,
             .first_copy_rows = 4, // a first copy starts narrow; it grows as its tokens land
@@ -128,7 +132,7 @@ pub const Lanes = struct {
     /// Root/context copies use the same verify/keep path and shared cost allocator as every target window.
     pub fn factsWithCopies(self: *Lanes, enabled: bool) lanes.Model {
         self.copy_confidence = enabled and self.x.e.mtp;
-        return copy_policy.apply(self.facts(), enabled, self.x.e.drafter == null and self.costs != null);
+        return copy_policy.apply(self.facts(), enabled, (self.x.e.drafter == null or self.x.e.m.priced_windows) and self.costs != null);
     }
 
     fn of(ptr: *anyopaque) *Lanes {
@@ -537,7 +541,6 @@ pub const Lanes = struct {
             l.held_n = depth;
         }
     }
-
     /// DFlash2: every request's kept rows committed, then one block round for them all (cuda_follow's block step).
     fn draftBlock(self: *Lanes, requests: []const be.DraftRequest) !void {
         if (requests.len > dflash.MAX_S) return error.TooManyStreams;
@@ -560,12 +563,8 @@ pub const Lanes = struct {
         var drafting: usize = 0; // the streams this pass drafts for (the block's S): the chain cut is chosen by their count
         for (requests) |r| drafting += @intFromBool(r.depth > 0);
         const cut = self.x.e.drafter.?.knobs.cutFor(drafting, try dflash.confidence());
-        for (requests, held[0..requests.len]) |r, l| {
-            l.held_n = @min(r.depth, max_held);
-            draw.holdChain(l.chances[0..l.held_n], cut); // past the first, a chain stops where its chance product falls under the cut
-        }
+        copy_policy.blockChancesWithCut(requests, held[0..requests.len], self.x.e.m.priced_windows, cut);
     }
-
     /// Each held draft's chance, DFlash2's or the MTP head's under --mtp-confidence (else the per-depth rates stand).
     fn chancesFn(ptr: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
         const self = of(ptr);
@@ -582,7 +581,6 @@ pub const Lanes = struct {
         for (out[n..]) |*c| c.* = 0;
         return true;
     }
-
     /// The stream left the rounds: its sequence is freed, or its pages given back, on every rank (slot 0 stays).
     fn releaseFn(ptr: *anyopaque, s: *lanes.Stream) void {
         const self = of(ptr);
@@ -592,7 +590,6 @@ pub const Lanes = struct {
         if (self.lanes.count() == 0) self.x.idle() catch |err| std.log.err("the other ranks' idle step: {s}", .{@errorName(err)});
     }
 };
-
 /// Eligibility for the maintained fresh-prompt batching path.
 pub fn canBatch(s: anytype) bool {
     return s.prompt_logprobs == null and s.images.len == 0 and s.reuse.saved == null and s.prompt_len <= engine.prompt_rows and s.chunks.len == 0; // a batched pass keeps nothing at a request start

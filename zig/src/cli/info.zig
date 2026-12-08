@@ -1,8 +1,10 @@
 //! The `info` command: one checkpoint's family, format, context, weights size and memory floor or startup budget.
 const std = @import("std");
+const info_qwen4 = @import("info_qwen4.zig");
 const Allocator = std.mem.Allocator;
 const hub = @import("hub.zig");
 const core = @import("core");
+const registry = core.pipeline_registry;
 const checkpoint = if (@hasDecl(core, "checkpoint_host")) core.checkpoint_host else core.checkpoint;
 
 pub const GiB: u64 = 1 << 30;
@@ -45,28 +47,43 @@ pub fn run(a: Allocator, io: std.Io, out: *std.Io.Writer, env: ?*const std.proce
 pub fn runStart(a: Allocator, io: std.Io, out: *std.Io.Writer, env: ?*const std.process.Environ.Map, override: ?[]const u8, model: []const u8, start: Start) !u8 {
     const dir: []const u8 = blk: {
         if (hub.isDir(io, model)) break :blk model;
-        if (hub.isRepoIdLike(model)) {
+        const at = std.mem.indexOfScalar(u8, model, '@');
+        const id = if (at) |i| model[0..i] else model;
+        const revision = if (at) |i| model[i + 1 ..] else null;
+        if (hub.isRepoIdLike(id) and (revision == null or hub.revisionOk(revision.?))) {
             const root = try hub.cacheDir(a, env, override);
-            if (try hub.cachedSnapshot(a, io, root, model)) |snapshot| break :blk snapshot;
+            if (try hub.cachedSnapshotRev(a, io, root, id, revision)) |snapshot| break :blk snapshot;
             try out.print("{s} is not in the Hugging Face cache; run: tensorfold pull {s}\n", .{ model, model });
             return 1;
         }
-        try out.print("{s} is neither a directory nor a Hugging Face repo id (owner/name)\n", .{model});
+        try out.print("{s} is neither a directory nor a Hugging Face repo id (owner/name[@revision])\n", .{model});
         return 1;
     };
+    if (try pipelineInfo(a, io, out, model, dir)) |code| return code;
+    var fitq_why: core.fitq.Why = .{};
+    var fitq_model = core.fitq.folder.detectModel(a, io, dir, .{ .why = &fitq_why }) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        const msg = if (fitq_why.len > 0) fitq_why.text() else @errorName(e);
+        try out.print("{s}: FITQ folder refused: {s}\n", .{ model, msg });
+        return 1;
+    };
+    defer if (fitq_model) |*m| m.deinit();
     var problem: []const u8 = "";
     const bytes = @import("checkpoint_config").read(a, io, dir, &problem) catch |e| {
         if (e == error.OutOfMemory) return e;
         try out.print("{s}: {s}\n", .{ model, problem });
         return 1;
     };
-    if (bytes) |b| a.free(b);
+    defer if (bytes) |b| a.free(b);
     const model_type = hub.modelType(a, io, dir);
+    if (std.mem.eql(u8, model_type, "qwen4_exp")) {
+        if (bytes) |b| if (try info_qwen4.report(a, io, out, dir, b)) |code| return code;
+    }
     const family = hub.family(model_type) orelse {
         try out.print("{s}: no registered Zig family serves model_type {s}; the 0.6 line may: tensorfold@0.6\n", .{ model, model_type });
         return 1;
     };
-    const flash_metal = @import("builtin").os.tag == .macos and std.mem.eql(u8, model_type, "qwen4_exp");
+    const flash_metal = fitq_model == null and @import("builtin").os.tag == .macos and std.mem.eql(u8, model_type, "qwen4_exp");
     const on_disk = if (flash_metal) try @import("flashnext_memory").weightBytes(checkpoint, a, io, dir) else try hub.sizeOf(a, io, dir);
     // Qwen4 reads its PLE lookup tables from the mapped files: price only what it holds in GPU memory.
     const weights = if (flash_metal) on_disk else try @import("resident.zig").residentBytes(a, io, dir, model_type, on_disk);
@@ -77,7 +94,22 @@ pub fn runStart(a: Allocator, io: std.Io, out: *std.Io.Writer, env: ?*const std.
     };
     const title = if (details.is_bolt) "Nemotron 3.5 Bolt" else family.title;
     try out.print("family: {s} ({s})\n", .{ title, family.model_type });
-    if (hub.quantization(a, io, dir)) |q| {
+    if (fitq_model) |*fm| {
+        if (fm.default_code) |code|
+            try out.print("format: FITQ ({s})\n", .{code})
+        else
+            try out.writeAll("format: FITQ\n");
+        var dwhy: core.fitq.Why = .{};
+        var bundled = core.fitq.folder.discoverDrafter(a, io, fm, null, .{ .why = &dwhy }) catch |e| {
+            if (e == error.OutOfMemory) return e;
+            const msg = if (dwhy.len > 0) dwhy.text() else @errorName(e);
+            try out.print("{s}: FITQ drafter refused: {s}\n", .{ model, msg });
+            return 1;
+        };
+        defer if (bundled) |*bd| bd.deinit();
+        if (bundled) |bd|
+            try out.print("drafter: FITQ ({s}, {s})\n", .{ bd.info.linear orelse "unknown", @tagName(bd.pairing) });
+    } else if (hub.quantization(a, io, dir)) |q| {
         try out.print("format: {d}-bit, group {d}\n", .{ q.bits, q.group });
     } else if (details.modelopt_formats) |formats| {
         if (formats.len == 1) {
@@ -110,6 +142,27 @@ pub fn runStart(a: Allocator, io: std.Io, out: *std.Io.Writer, env: ?*const std.
         @as(f64, @floatFromInt(weights + runtime_margin)) / GiB,
         @as(f64, @floatFromInt(runtime_margin)) / GiB,
     });
+    return 0;
+}
+
+/// Prints a registered Diffusers pipeline's class, modality, subcomponents and backend; null without model_index.json.
+pub fn pipelineInfo(a: Allocator, io: std.Io, out: *std.Io.Writer, model: []const u8, dir: []const u8) !?u8 {
+    var problem: []const u8 = "";
+    const admitted = registry.admitDir(a, io, dir, &problem) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        defer if (problem.len > 0) a.free(problem);
+        try out.print("{s}: {s}\n", .{ model, problem });
+        return 1;
+    };
+    const adm = admitted orelse return null;
+    defer a.free(adm.class_name);
+    try out.print("pipeline: {s} ({s}, Diffusers model_index.json)\n", .{ adm.class_name, @tagName(adm.spec.kind) });
+    try out.writeAll("subcomponents: ");
+    for (adm.spec.components, 0..) |c, i| {
+        if (i != 0) try out.writeAll(", ");
+        try out.writeAll(c.name);
+    }
+    try out.print("\nbackend: {s}\n", .{adm.spec.backend_note});
     return 0;
 }
 
@@ -267,6 +320,76 @@ test "info prints family and a smaller startup budget for the 35B shape than the
     try std.testing.expect(has(large, "startup budget:"));
     try std.testing.expect(gibOf(small) > 0);
     try std.testing.expect(gibOf(small) < gibOf(large));
+}
+
+test "hub revisions: info rejects invalid revisions and accepts named refs" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const config = "{\"model_type\":\"nemotron_h\",\"max_position_embeddings\":1111}";
+    try tmp.dir.createDirPath(io, "models--Org--Repo/snapshots/" ++ sha);
+    try tmp.dir.writeFile(io, .{ .sub_path = "models--Org--Repo/snapshots/" ++ sha ++ "/config.json", .data = config });
+    try tmp.dir.writeFile(io, .{ .sub_path = "models--Org--Repo/snapshots/config.json", .data = config });
+    try tmp.dir.createDirPath(io, "models--Org--Repo/refs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models--Org--Repo/refs/release-1.2_3", .data = sha ++ "\n" });
+    var out: std.Io.Writer.Allocating = .init(a);
+    for ([_][]const u8{ "", ".", "..", "../x", "a/b", "a\\b", ".hidden", "a..b", "a@b" }) |revision| {
+        out.clearRetainingCapacity();
+        const model = try std.fmt.allocPrint(a, "Org/Repo@{s}", .{revision});
+        try std.testing.expectEqual(@as(u8, 1), try run(a, io, &out.writer, null, root, model));
+        try std.testing.expect(has(out.written(), "neither a directory nor a Hugging Face repo id"));
+    }
+    out.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u8, 0), try run(a, io, &out.writer, null, root, "Org/Repo@release-1.2_3"));
+    try std.testing.expect(has(out.written(), "context: 1111\n"));
+    const snapshot = try std.fs.path.join(a, &.{ root, "models--Org--Repo/snapshots/" ++ sha });
+    const expected = try a.dupe(u8, out.written());
+    out.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u8, 0), try run(a, io, &out.writer, null, root, snapshot));
+    try std.testing.expectEqualStrings(expected, out.written());
+    try tmp.dir.createDirPath(io, "models/x@7b");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/x@7b/config.json", .data = config });
+    const local = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models/x@7b", .{tmp.sub_path});
+    out.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u8, 0), try run(a, io, &out.writer, null, root, local));
+    try std.testing.expectEqualStrings(expected, out.written());
+}
+
+fn checkPinnedInfo(present: bool) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    if (present) {
+        try tmp.dir.createDirPath(io, "models--Org--Repo/snapshots/" ++ sha_a);
+        try tmp.dir.writeFile(io, .{ .sub_path = "models--Org--Repo/snapshots/" ++ sha_a ++ "/config.json", .data = "{\"model_type\":\"nemotron_h\",\"max_position_embeddings\":1111}" });
+    }
+    try tmp.dir.createDirPath(io, "models--Org--Repo/snapshots/" ++ sha_b);
+    try tmp.dir.writeFile(io, .{ .sub_path = "models--Org--Repo/snapshots/" ++ sha_b ++ "/config.json", .data = "{\"model_type\":\"nemotron_h\",\"max_position_embeddings\":2222}" });
+    try tmp.dir.createDirPath(io, "models--Org--Repo/refs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models--Org--Repo/refs/" ++ sha_a, .data = sha_b ++ "\n" });
+    var out: std.Io.Writer.Allocating = .init(a);
+    const code = try run(a, io, &out.writer, null, root, "Org/Repo@" ++ sha_a);
+    try std.testing.expectEqual(@as(u8, if (present) 0 else 1), code);
+    try std.testing.expect(has(out.written(), if (present) "context: 1111\n" else "is not in the Hugging Face cache"));
+}
+
+test "hub revisions: info uses the full SHA snapshot despite a conflicting ref" {
+    try checkPinnedInfo(true);
+}
+
+test "hub revisions: info refuses a missing full SHA despite a conflicting ref" {
+    try checkPinnedInfo(false);
 }
 
 fn has(text: []const u8, needle: []const u8) bool {
@@ -459,9 +582,9 @@ test "info prices a Qwen3.8-27B start from serve's charge: context, streams and 
     const past = try price27(a, io, dir, 4096, .{ .context = 300000 });
     try std.testing.expectEqual(@as(u8, 1), past.code);
     try std.testing.expect(has(past.text, "--context 300000 is outside this Qwen checkpoint's 1 to 262,144 tokens"));
-    // a shape the engine refuses (16 query heads over 2 KV heads) keeps the floor
+    // a shape the engine refuses (20 query heads over 4 KV heads, a group of 5) keeps the floor
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data =
-        \\{"model_type":"qwen3_5","hidden_size":5120,"intermediate_size":17408,"num_hidden_layers":64,"vocab_size":248320,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"linear_num_key_heads":16,"linear_num_value_heads":48,"linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,"rms_norm_eps":0.000001,"partial_rotary_factor":0.25,"rope_theta":10000000,"full_attention_interval":4,"max_position_embeddings":262144,"eos_token_id":248046}
+        \\{"model_type":"qwen3_5","hidden_size":5120,"intermediate_size":17408,"num_hidden_layers":64,"vocab_size":248320,"num_attention_heads":20,"num_key_value_heads":4,"head_dim":256,"linear_num_key_heads":16,"linear_num_value_heads":48,"linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,"rms_norm_eps":0.000001,"partial_rotary_factor":0.25,"rope_theta":10000000,"full_attention_interval":4,"max_position_embeddings":262144,"eos_token_id":248046}
     });
     const refused = try price27(a, io, dir, 4096, .{});
     try std.testing.expectEqual(@as(u8, 0), refused.code);

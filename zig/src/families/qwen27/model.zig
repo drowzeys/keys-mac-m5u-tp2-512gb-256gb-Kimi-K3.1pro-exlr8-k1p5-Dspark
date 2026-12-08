@@ -44,6 +44,8 @@ pub const Model = struct {
     steer: ?*steer.Plan = null,
     /// widths.Widths.tag: 0 for a uniform 4-bit g64 checkpoint.
     widths_tag: u64 = 0,
+    /// An EXLR8 folder storing several widths: the chosen manifest's fingerprint, bound into disk state keys.
+    exlr8_variant_tag: u64 = 0,
     /// Opt-in prepared extents; checkpoint aliases and task/KV/MTP/ANE storage are intentionally excluded.
     idle_release: ?*IdleRelease = null,
 
@@ -119,27 +121,38 @@ pub const Model = struct {
         var problem: cfg.Problem = .{};
         var served = opts; // main's opt-in tied head, as parseServed reads it
         served.allow_tied = try platform.environment.read(bool, @import("tied_head.zig").flag, false);
-        const c = cfg.parseWithOptionsWhy(a, text, generation, served, &problem) catch |e| {
+        var c = cfg.parseWithOptionsWhy(a, text, generation, served, &problem) catch |e| {
             if (problem.len != 0) std.log.err("{s}: {s}", .{ path, problem.text() });
             return e;
         };
+        var ex_why: @import("qwen_exlr8").plan.Problem = .{};
+        const ex = @import("exlr8_weights.zig").Reader.open(a, io, dir, opts.exlr8_variant, &ex_why) catch |err| {
+            std.log.err("{s}", .{ex_why.text()});
+            return err;
+        };
+        defer if (ex) |r| r.deinit(io);
+        if (ex) |r| try @import("exlr8_weights.zig").admitRelease(c, ranks, r.plan.dims);
         if (c.tied_head and ranks != 1) return error.TiedHeadNeedsOneRank;
+        if (ex != null) c.shift_norms = true;
         var local = c;
         const shard = if (ranks == 1) cfg.Shard{ .rank = 0, .ranks = 1, .global = c, .local = local } else try cfg.split(&local, rank, ranks, mode);
         try supported(shard.global);
-        var ws = try widths.Widths.resolveModel(a, text, shard.local);
+        var ws = if (ex != null) try @import("exlr8_weights.zig").scaffold(a, shard.local) else try widths.Widths.resolveModel(a, text, shard.local);
         defer ws.deinit();
         const m = try idle_release.createModel(Model, a);
         errdefer a.destroy(m);
         m.allocator = a;
         m.shard = shard;
         m.config = shard.local;
-        m.widths_tag = ws.tag();
+        m.widths_tag = if (ex) |r| r.fingerprint else ws.tag();
+        if (ex) |r| if (r.plan.unselected != 0) {
+            m.exlr8_variant_tag = r.fingerprint;
+        };
         m.device = try mtl.Device.init();
         errdefer m.device.deinit();
         if (!qualifiedGeneration(m.device.generation())) return error.QwenMetalQualificationRequired;
         var why: widths.Why = .{};
-        widths.admit(&ws, shard.local, .{ .tensor_units = m.device.tensorUnits() }, &why) catch |err| {
+        if (ex == null) widths.admit(&ws, shard.local, .{ .tensor_units = m.device.tensorUnits() }, &why) catch |err| {
             std.log.err("qwen27: {s} (layer {?d}) is {d}-bit group {d}; this chip's projection kernels do not run it ({s})", .{ why.module, why.layer, why.width.bits, why.width.group, @errorName(why.reason) });
             return err;
         };
@@ -155,7 +168,7 @@ pub const Model = struct {
         m.checkpoint = core.checkpoint_metal.Checkpoint.init(a);
         errdefer m.checkpoint.deinit();
         const headers = timing.span(.checkpoint_headers);
-        const files = try core.checkpoint_host.shardFiles(a, io, dir);
+        const files = try @import("exlr8_weights.zig").shardFiles(a, io, dir, ex != null);
         defer core.checkpoint_host.freeShardFiles(a, files);
         const sn_prefixes = [_][]const u8{ "model.language_model.", "language_model.", "model.layers.", "model.embed_tokens.", "model.norm.", "lm_head." };
         // projections stay in the files until load repacks them: the weights live once, in their lane layouts
@@ -169,7 +182,7 @@ pub const Model = struct {
         }
         headers.end();
         const packing = timing.span(.read_pack);
-        m.weights = try wts.load(a, m.device, &m.checkpoint, &m.shard, &ws);
+        m.weights = if (ex) |reader| try @import("exlr8_weights.zig").load(a, m.device, reader) else try wts.load(a, m.device, &m.checkpoint, &m.shard, &ws);
         errdefer m.weights.deinit();
         const quiet = try platform.environment.read(u32, "TF_Q27_IDLE_RELEASE", 0);
         if (quiet != 0) {
@@ -182,6 +195,10 @@ pub const Model = struct {
         const pipelines = timing.span(.weight_pipelines);
         m.kernels = .{ .allocator = a, .device = m.device, .raw_tiles = !m.device.tensorUnits(), .long_prompt = quant.longPrompt(std.mem.span(m.device.name()), m.device.tensorUnits()), .sn = if (shard.local.looped) core.sensenova_loop.linear_gpu.LinearGpu.init(a, m.device) else null, .sn_xs128_mode = shard.local.looped and ws.head.kind == .awq };
         errdefer m.kernels.deinit();
+        if (ex) |r| {
+            m.kernels.exlr8 = try @import("exlr8_gpu.zig").Runtime.init(a, m.device);
+            if (r.plan.dims.text_only) m.kernels.exlr8.?.rows = try @import("exlr8_rows.zig").Runtime.init(m.device);
+        }
         if (m.kernels.sn) |*sn| try sn.reserve(@import("gpu_frame.zig").max_rows, ws.head.kind == .awq);
         m.glue = try glue.Kernels.init(m.device);
         errdefer m.glue.deinit();
@@ -207,6 +224,7 @@ pub const Model = struct {
     pub fn loadMtp(m: *Model, io: std.Io, dir: []const u8) !void {
         if (!m.share_pending) return error.MtpAfterFilesClosed;
         if (m.weights.mtp != null) return;
+        if (m.weights.exlr8) return error.MissingMtpFile;
         const path = try std.fs.path.joinZ(m.allocator, &.{ dir, wts.mtp_file });
         defer m.allocator.free(path);
         std.Io.Dir.cwd().access(io, path, .{}) catch return error.MissingMtpFile;
@@ -297,11 +315,12 @@ pub fn promptRows(c: cfg.Config, generation: u32, geometry: @import("attention_p
     return @import("prompt_rows.zig").frameRequested(generation, c.moe(), value, geometry);
 }
 
-/// The qualified sizes: the 27B's, and the 9B's (half the depth, narrower layers, the same heads of 256 and 128).
-const Size = struct { hidden: usize, intermediate: usize, layers: usize, heads: usize, v_heads: usize };
+/// The qualified sizes: the 27B's, the 9B's, and the tied 4B (the same heads of 256 and 128).
+const Size = struct { hidden: usize, intermediate: usize, layers: usize, heads: usize, v_heads: usize, kv_heads: usize };
 const sizes = [_]Size{
-    .{ .hidden = 5120, .intermediate = 17408, .layers = 64, .heads = 24, .v_heads = 48 },
-    .{ .hidden = 4096, .intermediate = 12288, .layers = 32, .heads = 16, .v_heads = 32 },
+    .{ .hidden = 5120, .intermediate = 17408, .layers = 64, .heads = 24, .v_heads = 48, .kv_heads = 4 },
+    .{ .hidden = 4096, .intermediate = 12288, .layers = 32, .heads = 16, .v_heads = 32, .kv_heads = 4 },
+    .{ .hidden = 2560, .intermediate = 9216, .layers = 32, .heads = 16, .v_heads = 32, .kv_heads = 4 },
 };
 
 /// The served config: a dense tied head is admitted only under TF_QWEN27_TIED_HEAD=1.
@@ -311,13 +330,13 @@ pub fn parseServed(a: std.mem.Allocator, text: []const u8, generation: ?[]const 
 
 fn qualifiedSize(c: cfg.Config) bool {
     const layers = c.physicalLayers();
-    for (sizes) |z| if (c.hidden == z.hidden and c.intermediate == z.intermediate and layers == z.layers and c.heads == z.heads and c.v_heads == z.v_heads) return true;
+    for (sizes) |z| if (c.hidden == z.hidden and c.intermediate == z.intermediate and layers == z.layers and c.heads == z.heads and c.v_heads == z.v_heads and c.kv_heads == z.kv_heads) return true;
     return false;
 }
 
 /// A qualified shape and layer schedule; per-module widths are admitted by widths.admit once the chip is known.
 pub fn supported(c: cfg.Config) !void {
-    const dense = qualifiedSize(c) and c.kv_heads == 4 and c.k_heads == 16 and !c.moe();
+    const dense = qualifiedSize(c) and c.k_heads == 16 and !c.moe();
     // Ornith-1.5-122B: 256 experts of 1,024 and a shared expert of 1,024 over 3,072, 32 heads over 2 of 256
     const routed = c.hidden == 3072 and c.intermediate == 1024 and c.layers == 48 and c.heads == 32 and c.kv_heads == 2 and c.k_heads == 16 and c.v_heads == 64 and c.experts == 256 and c.top_k == 8 and c.moe_intermediate == 1024;
     if (!(dense or routed or a3b(c)) or c.vocab != 248320) return error.UnqualifiedQwenShape;
@@ -362,6 +381,32 @@ test "the 27B's Neural Engine share of 3,072 columns holds 5,760 MiB of fp16 wei
     try std.testing.expectEqual(@as(u64, 5760 << 20), ane_mlp.Share.bytes(c, 3072));
 }
 
+fn testShapeTied(hidden: u32, intermediate: u32, layers: u32, heads: u32, v_heads: u32) !void {
+    // the tied-aware parser with admission enabled: the same shape the serve path takes under the gate
+    var problem: cfg.Problem = .{};
+    const a = std.testing.allocator;
+    const text = try std.fmt.allocPrint(a,
+        \\{{"model_type":"qwen3_5","text_config":{{"model_type":"qwen3_5_text","hidden_size":{d},"intermediate_size":{d},
+        \\ "num_hidden_layers":{d},"num_attention_heads":{d},"num_key_value_heads":4,"head_dim":256,"vocab_size":248320,
+        \\ "tie_word_embeddings":true,"linear_num_key_heads":16,"linear_num_value_heads":{d},"linear_key_head_dim":128,"linear_value_head_dim":128,
+        \\ "linear_conv_kernel_dim":4,"partial_rotary_factor":0.25,"eos_token_id":248044}}}}
+    , .{ hidden, intermediate, layers, heads, v_heads });
+    defer a.free(text);
+    return supported(try cfg.parseTied(a, text, null, &problem, true));
+}
+
+fn testShapeKv(hidden: u32, intermediate: u32, layers: u32, heads: u32, kv_heads: u32, v_heads: u32) !void {
+    const a = std.testing.allocator;
+    const text = try std.fmt.allocPrint(a,
+        \\{{"model_type":"qwen3_5","text_config":{{"model_type":"qwen3_5_text","hidden_size":{d},"intermediate_size":{d},
+        \\ "num_hidden_layers":{d},"num_attention_heads":{d},"num_key_value_heads":{d},"head_dim":256,"vocab_size":248320,
+        \\ "linear_num_key_heads":16,"linear_num_value_heads":{d},"linear_key_head_dim":128,"linear_value_head_dim":128,
+        \\ "linear_conv_kernel_dim":4,"partial_rotary_factor":0.25,"eos_token_id":248044}}}}
+    , .{ hidden, intermediate, layers, heads, kv_heads, v_heads });
+    defer a.free(text);
+    return supported(try cfg.parse(a, text, null));
+}
+
 fn testShape(hidden: u32, intermediate: u32, layers: u32, heads: u32, v_heads: u32) !void {
     const a = std.testing.allocator;
     const text = try std.fmt.allocPrint(a,
@@ -377,7 +422,11 @@ fn testShape(hidden: u32, intermediate: u32, layers: u32, heads: u32, v_heads: u
 test "a qwen3_5 dense checkpoint opens at the 27B and 9B shapes and refuses its neighbours" {
     try testShape(5120, 17408, 64, 24, 48);
     try testShape(4096, 12288, 32, 16, 32);
-    try std.testing.expectError(error.UnqualifiedQwenShape, testShape(2560, 9216, 32, 16, 32)); // the 4B
+    try testShapeTied(2560, 9216, 32, 16, 32); // the tied 4B: qualified by #3702's size rows
+    // Wrong KV counts must refuse even with a consistent GDN width set.
+    try std.testing.expectError(error.UnqualifiedQwenShape, testShapeKv(2560, 9216, 32, 16, 2, 32));
+    // the 0.8B row, KV 4 (the 4B's KV count)
+    try std.testing.expectError(error.UnqualifiedQwenShape, testShapeKv(1024, 3584, 24, 8, 4, 16));
     try std.testing.expectError(error.UnqualifiedQwenShape, testShape(4096, 12288, 64, 16, 32)); // 9B widths, 27B depth
     try std.testing.expectError(error.UnqualifiedQwenShape, testShape(5120, 17408, 64, 24, 32)); // 27B, 9B GDN heads
 }

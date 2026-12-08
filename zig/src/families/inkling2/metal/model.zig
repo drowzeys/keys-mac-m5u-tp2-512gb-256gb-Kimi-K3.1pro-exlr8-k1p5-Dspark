@@ -7,6 +7,7 @@ const layer_plan = @import("../plan.zig");
 const ck = @import("../../../core/checkpoint_metal.zig");
 const shards = @import("core").checkpoint_host;
 const attention = @import("attention.zig");
+const commit = @import("commit.zig");
 const glue = @import("glue.zig");
 const experts = @import("experts.zig");
 const loop = @import("loop.zig");
@@ -246,14 +247,20 @@ fn loadWeights(m: *Model, io: std.Io, dir: []const u8) !Weights {
     return w;
 }
 
+/// TF_INKLING2_FEWER_LAUNCHES unset or blank: main's separate projection routes and role gates.
+pub const fewer_launches_default = false;
+
 pub const Model = struct {
     gpa: std.mem.Allocator,
     device: mtl.Device,
     queue: mtl.Queue,
     config: cfg.Config,
+    /// Fused visit projections and decode role gates: opt-in until device byte equality with main is shown.
+    fewer_launches: bool = fewer_launches_default,
     checkpoint: ck.Checkpoint,
     weights: Weights,
     weight_plan: layer_plan.Plan,
+    commit_visits: u8 = commit.default_visits,
     attention: attention.Kernels,
     relbias_min: u32,
     glue: glue.Pipelines,
@@ -266,6 +273,8 @@ pub const Model = struct {
     dense_mma: ?dense_file.Mma,
     /// A prompt's register-tiled bf16 projections, where the GPU has tensor units (M5+).
     dense_tiled: ?dense_file.Tiled,
+    /// Six visit input projections share one launch for chunks of at most 32 rows.
+    visit_dense: dense_file.VisitDense = undefined, // loaded only when fewer_launches
     runtime: [runtime_names.len]mtl.Pipeline,
     batch_reset: bool = false,
     sample: sample_file.SamplePipelines,
@@ -296,6 +305,7 @@ pub const Model = struct {
         const m = try gpa.create(Model);
         errdefer gpa.destroy(m);
         m.gpa = gpa;
+        m.fewer_launches = try @import("sys").environment.read(bool, "TF_INKLING2_FEWER_LAUNCHES", fewer_launches_default);
         const config_path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
         defer gpa.free(config_path);
         const text = try std.Io.Dir.cwd().readFileAlloc(io, config_path, gpa, .limited(1 << 24));
@@ -308,6 +318,7 @@ pub const Model = struct {
         try admitConfig(&m.config);
         m.batch_reset = try sys.environment.read(bool, "TF_INKLING2_BATCH_RESET", false);
         m.relbias_min = try env.read(u32, "TF_INKLING2_RELBIAS", attention.relbias.default_min_context);
+        m.commit_visits = try commit.visitsFromEnv();
         m.device = try mtl.Device.init();
         errdefer m.device.deinit();
         m.queue = try m.device.queue();
@@ -409,6 +420,9 @@ pub const Model = struct {
         errdefer if (m.dense_mma) |mma| mma.deinit();
         m.dense_tiled = try dense_file.Tiled.load(m.device);
         errdefer if (m.dense_tiled) |tiled| tiled.deinit();
+        // only the opt-in launches use the fused visit pipelines: unset, a load compiles nothing new
+        if (m.fewer_launches) m.visit_dense = try dense_file.VisitDense.load(m.device);
+        errdefer if (m.fewer_launches) m.visit_dense.deinit();
         {
             const lib = try mtl.Library.fromSource(m.device, runtime_source, mtl.CompileOptions.mlx());
             defer lib.deinit();
@@ -445,6 +459,7 @@ pub const Model = struct {
         for (m.dense) |p| p.deinit();
         if (m.dense_tiled) |tiled| tiled.deinit();
         if (m.dense_mma) |mma| mma.deinit();
+        if (m.fewer_launches) m.visit_dense.deinit();
         m.tree.deinit();
         m.loop.deinit();
         m.experts.deinit();

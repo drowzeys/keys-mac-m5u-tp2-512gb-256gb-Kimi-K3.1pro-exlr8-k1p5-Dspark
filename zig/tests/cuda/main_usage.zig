@@ -31,6 +31,7 @@ pub const usage =
     \\  nvfp4-nz5                 NVFP4_NZ5's block 32 experts: E2M1's bytes with each +5 a 4 under a scale 1.25x as large
     \\  lane-half                 lane half tiles (MXFP8, BF16): bytes equal to the 64-column tile, FP64, cold-weight time
     \\  group-proj                grouped same-input lane projections: each one's bytes equal its own launch, rows 1-16
+    \\  prompt16-smallm           RTX 5090 Mobile prompt16 dispatch-boundary bytes and production-row timing
     \\  lane-half-n               TF_QMMF_HALF_BN half tiles (FP4, FP8, FP8G): bytes equal to the 64-column tile, rows 1-16
     \\  flashnext-dense-hc        dense connection weights and FP32 normalization against FP64
     \\  flashnext-hc              Flash Next's own hyper-connection and n-gram glue against float64 (synthetic rows)
@@ -99,11 +100,14 @@ pub const usage =
     \\  recapture MODEL           graphs captured again while another sequence is bound: both keep their sampling rules
     \\  paged MODEL IDS_FILE      a paged sequence against the own one: prompt pass, decode, resumes across page edges
     \\  grouped-plan <dir>        the shared expert plan against experts.route's bytes (oracle/grouped_plan.py)
+    \\  grouped-plan-wm           plan_wm and plan_rows_wm against the old planner: IDs -1, E, 1024 and partial warps
     \\  fp8-lane <dir>            block-FP8 projections against the Python lane matmul's bytes (oracle/fp8_lane.py)
     \\  fp8-experts <dir>         grouped block-FP8 experts against recorded fixture bytes
     \\  nvfp4-experts <dir>       grouped NVFP4 experts against recorded fixture bytes
     \\  bf16-experts [contract]   grouped bf16 experts against float64 (repack, up, downs, rows, forms); contract: gates 1-4, controls red
     \\  mxfp4-experts [contract]  grouped MXFP4 experts' downs: bf16 experts' bytes on the decoded weights; contract: SiTU's up and the downs, gates 1-4, controls red
+    \\  gigachat4-norm            GigaChat 4's GatedNorm (RMSNorm, the 16-wide sigmoid gate): contract gates 1-4, controls red
+    \\  gigachat4-norm-ckpt DIR   GigaChat 4's GatedNorm at every site of a checkpoint, its own weights, inside float64's range
     \\  ernie5_5-head             ERNIE 5.5's MultiMax on the head's fp32 logits: contract gates 1-4, controls red
     \\  ernie5_5-index            ERNIE 5.5's DSA indexer keys and key lists: contract gates 1-4, controls red
     \\  ernie5_5-mhc              ERNIE 5.5's mHC: pre side (mixes, Sinkhorn, collapse, norm), post side, hc_head, broadcast: contract gates 1-4, controls red
@@ -112,12 +116,16 @@ pub const usage =
     \\  ernie5_5-vha              ERNIE 5.5's VHA (the attention output's 64 heads mixed at rank 16): contract gates 1-4, controls red
     \\  ernie5_5-inv-rope         ERNIE 5.5's inverse rope (the attention output's GPT-J pairs turned back): contract gates 1-4, controls red
     \\  ernie5_5-out-gate         ERNIE 5.5's output gate (z bf16(sigmoid(g)) as torch rounds it): contract gates 1-4, controls red
+    \\  ernie5_5-long <ckpt> <tokens>  a release cut by layers through a long prompt: greedy draws on the stream's own rows, on shuffled pool pages whole and in chunks, and on two virtual ranks on pages, logits byte for byte
     \\  ernie5_5-moe              ERNIE 5.5's router (two sigmoid scores, top k by score + bias, scaled weights): contract gates 1-4, controls red
+    \\  ernie5_5-window           ERNIE 5.5's verify windows: 1 to 8 rows in one call as fed a row at a time, a window rolled back and a stream saved and restored, byte for byte
+    \\  ernie5_5-tp <ckpt> <rank> <world>  a release cut by layers: greedy and sampled draws, unsplit and on two virtual ranks (world 1) or the real split (world 2: NCCL_COMM_ID, TF_RANK_SECRET_FILE), logits byte for byte
     \\  projection-f32            FP32 projection outputs against FP64, rounding and row/reduction invariance
     \\  mxfp8                     MXFP8 strided projections against FP64 and row-count invariance
     \\  quant-ref                 FP8 and NVFP4 projections and experts against float64 references (synthetic)
     \\  affine8                   MLX affine 2 to 8-bit tiles and the 8-bit lane_gemv: widened codes, float64, rows (synthetic)
     \\  native-fp                 -Dnative-fp-decode: hardware e2m1/e4m3 pair decode equals software on every finite input
+    \\  fp8-mma-exact [--plant-bit] Old/new FP8 MMA u32 bits on sm_120a/sm_121a; planted mode must fail
     \\  affine4-decode            affine-4 decode at the Qwen3.5 shapes: row counts and segmented launches byte for byte
     \\  absorb-batch              DFlash2 absorb projections over 1/4/8/16 streams' rows in one pass vs each alone, byte for byte
     \\  wide-rounds               Nemotron Lightning dense calls at 17-32 rows vs 16-row calls (affine-4, NVFP4), byte for byte
@@ -148,6 +156,7 @@ pub const usage =
     \\  exl3-midm                 the mid-M kernels, linear_wc and the projection groups against the linear, byte for byte
     \\  exl3-plans [shape]        the 27B's EXL3 shapes: every (K splits, warps) and layout timed at 1 and 16 rows
     \\  exl3-contract             EXL3's replacements of linear_body through gates 1-4, each control red (kernel-contract's subset)
+    \\  tfq5-rows-contract        TFQ5 dense decode: each row bit-equal to its single-row launch, gates 1-4, the row-split control red
     \\  exl3-tp2 <rank> <host:port> [dir]  EXL3 tensor parallel: rank shards vs the Python engine's, all-gathered (dir none skips them)
     \\  exl3-tiles [DIR]          EXL3's tile candidate: codebooks and tiles bit-equal, FP64, rows through qlinear and Dense
     \\  qwen35-tp-cut PACK [STEP]  the 27B's EXL3 weights cut for two ranks at the whole plan: each rank's columns, one run's bytes
@@ -171,6 +180,7 @@ pub const usage =
     \\  qwen-mt2-paged            paged MT2 through the engine's dispatch == the four-tile kernel and the whole cache, red controls
     \\  qwen-prompt-split         TF_QWEN_PROMPT_SPLITK's passes == hpattn8's bytes, whole and paged, red controls
     \\  qwen-prompt-coop          TF_QWEN_PROMPT_COOP's four shapes == hpattn8's bytes, whole and paged, red controls
+    \\  qwen-merge-wide           TF_QWEN_MERGE_WIDE's tf_q35_attn_merge_wide == tf_q35_attn_merge's bytes, 1-64 chunks and rows, red controls
     \\  qwen-shared-prefix [time] attn_rows's classes across streams on shared pages == each stream alone, red controls; time: A/B
     \\  qwen-norm-shift           qwen35.cu's _shift norms (BF16 checkpoints): 1 + w in FP32 within a BF16 ulp of float64, red controls
     \\  clef tiny DIR | head MODEL CASES OUT [--piece N]  Clef's joint schema head: the tiny fixture, gate 3's logits
@@ -228,6 +238,7 @@ pub const usage =
     \\  kolibri11-fp4-cache MODEL IDS Kolibri 1.1: indexed layers keep K and V as NVFP4 (sliding, Kolibri-1: bf16)
     \\  nvfp4-round                 tf_nvfp4_round_kv: K and V rows and cache rows equal core nvfp4_round bit for bit
     \\  kolibri-full MODEL IDS N    Kolibri-1: eager rows, steps, drafted, sampled, shared rounds, cuts and kept states alike
+    \\  kolibri-drafter-resume MODEL DRAFTER IDS N  Kolibri-1's EAGLE-3 drafter resumed from a kept state reads its own rows only
     \\  kolibri-audit-counts MODEL IDS N D  Kolibri: N prompt and D decode rows' launches per layer, checked by layer kind
     \\  kolibri-audit-taps MODEL IDS N OUT [INJECT]  Kolibri: one prompt's residuals and detail layers' stages into OUT
     \\  kolibri11-attn-ref MODEL IDS N  Kolibri 1.1: the last cache reader and its owner's attention vs float64
@@ -240,4 +251,7 @@ pub const usage =
     \\  glm-fp8g-shares          block-FP8 TP shares packed as GLM's loader packs them, on the lane, against FP64 of the cut
     \\  aot-fallback <dir>        a launch's 1 from the runtime-parameter variant: the folded variant's bits (#1003)
     \\
+    \\  ricursive-dflash2-attn-contract  Ripple's draft attention and top-32 through gates 1-4, controls red; timings
+    \\  ricursive-dflash2-contract Ripple's DFlash2 drafter glue (norms, prep, conv, SiLU) through gates 1-4, controls red
+    \\  ripple-drafted            Ripple drafted by DFlash2: drafted == plain at 1, 2 and 8 streams, admission (synthetic)
 ;

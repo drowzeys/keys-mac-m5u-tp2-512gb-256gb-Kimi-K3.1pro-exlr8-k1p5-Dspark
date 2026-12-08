@@ -115,7 +115,6 @@ const Rig = struct {
         r.s.part = part_at;
         r.s.native_part = native_part_at;
         r.s.dummy = 0x99;
-        r.s.part_zero = true;
         r.s.rank_input = 0x5000_0000;
         r.s.rank_gather = 0x6000_0000;
         r.s.rank_output = 0x7000_0000;
@@ -126,6 +125,7 @@ const Rig = struct {
         r.c.rank = 0;
         r.c.failed = false;
         r.c.round_graph = null;
+        r.c.roce = null;
         r.c.comm = @ptrFromInt(0x1000);
         r.c.link = .{ .fd = r.pair[0] };
         r.c.timeout_ms = 1000;

@@ -1,5 +1,4 @@
 //! The batched pass's kernels, scratch, a sequence's view, and the hooks a verify window or the MTP head passes.
-
 const std = @import("std");
 const cuda = @import("cuda");
 const gdn = @import("cuda_gdn.zig");
@@ -38,7 +37,6 @@ const out_sk = wt.out_sk;
 const Q4 = wt.Q4;
 const HcW = wt.HcW;
 const Layer = load.Layer;
-
 /// Normed-stream partial sums a row: D / 256 blocks of each stream.
 pub const pss_n = (dims / 256) * streams;
 /// The widest projection row: the DeltaNet's q|k|v|z|b|a (attention's q|k|v|indexer is 13952).
@@ -116,6 +114,7 @@ pub const LayerKeep = struct {
 pub const Keep = struct {
     layers: [layers_n]LayerKeep = @splat(.{}),
     mixer: HcKeep = .{},
+    loop: []const Keep = &.{}, // --loop-adapter: each extra pass's core DeltaNet rollback (cuda_loop_draft.zig)
 };
 
 /// A sequence of a training pass (Pass.spans): its first row and its rows.
@@ -268,8 +267,6 @@ pub const Scratch = struct {
     rank_gather: u64 = 0,
     rank_output: u64 = 0,
     rank_result: u64 = 0,
-    /// part's second cap-stride slice is zeros (native lanes write only the first): a writeback adds it once.
-    part_zero: bool = false,
     gout: u64 = 0,
     gxs: u64 = 0,
     ys: u64 = 0,
@@ -440,7 +437,6 @@ pub const Scratch = struct {
         s.rank_result = try s.add(gpa, d, cap * dims * 4);
         s.part = try s.add(gpa, d, partRows(cap) * dims * 4);
         try s.bufs.items[s.bufs.items.len - 1].fill8(0, stream.handle);
-        s.part_zero = true;
         s.gout = try s.add(gpa, d, cap * gdn.value_dim * 2);
         s.gxs = try s.add(gpa, d, cap * (gdn.value_dim / 32) * 4);
         s.ys = try s.add(gpa, d, cap * gdn.value_dim * 4);
@@ -539,7 +535,6 @@ pub const SeqState = struct {
 
 pub const scoreStride = sizes.scoreStride;
 pub const scoreBytes = sizes.scoreBytes;
-
 /// One stream's rows in a shared pass from `pos` on its own caches, and its window's rollback, hidden rows and scores.
 pub const Lane = struct { seq: SeqState, pos: usize, rows: usize = 1, keep: ?*const Keep = null, streams: u64 = 0, logits: u64 = 0 };
 
@@ -556,6 +551,8 @@ pub const Model = struct {
     ngram: *const ple.Ngram,
     /// The engine's own adds to the MoE outputs: a taught folder's pockets (null: none).
     pocket: ?MoeAdd = null,
+    /// --loop-adapter's overlay, folded for its passes (null: the stock layer order).
+    loop: ?*@import("cuda_loop_state.zig").Loop = null,
 };
 
 /// The rows' n-gram embeddings, gathered on a host thread while the GPU embeds and runs layer 0.

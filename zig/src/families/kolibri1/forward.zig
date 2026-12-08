@@ -62,6 +62,8 @@ pub const Model = struct {
     s: Scratch,
     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
     planned: ?usize = null, // a plan: the bytes counted, nothing allocated
+    taps: []const u32 = &.{},
+    tap_rows: u64 = 0,
     routes: ?Routes = null, // checks only: each layer's picks copied out after its route
     ix: ?indexed.Indexed = null, // 1.1 past every-key attention: indexed layers attend their owner's selection
     tap: ?@import("audit.zig").Tap = null, // a check's hook between a forward's stages (audit.zig); null serving
@@ -536,6 +538,7 @@ pub const Model = struct {
             try o.combine(m.s.y, prompt, wt, m.s.mo, n, sl, c.hidden);
             const after = if (i + 1 < w.layers.len) w.layers[i + 1].input_norm else w.norm;
             try o.addRms(m.s.mo, m.s.res, L.post_moe_norm, after, m.s.x, n, c.hidden, c.eps);
+            if (std.mem.indexOfScalar(u32, m.taps, @intCast(i))) |j| try @import("forward_taps.zig").capture(m, s, j, n);
             try @import("audit.zig").at(m, i, n, .out);
         }
         for (pick, 0..) |r, j| try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(m.s.sel + j * c.hidden * 2, m.s.x + r * c.hidden * 2, c.hidden * 2, s.handle), "cuMemcpyDtoDAsync");
@@ -590,7 +593,6 @@ pub const Model = struct {
         try g.exec.launchOn(s);
     }
 };
-
 test {
     _ = @import("forward_offsets_test.zig");
     _ = @import("forward_rope_test.zig");

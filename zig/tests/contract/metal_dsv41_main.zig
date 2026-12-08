@@ -11,6 +11,7 @@ const dsv41_fp8_tile = @import("metal_dsv41_fp8_tile.zig");
 const dsv41_topk512 = @import("metal_dsv41_topk512.zig");
 const dsv41_cand = @import("metal_dsv41_cand.zig");
 const dsv41_attn = @import("metal_dsv41_attn.zig");
+const dsv41_dspark_attn = @import("metal_dsv41_dspark_attn.zig");
 const dsv41_experts = @import("metal_dsv41_experts.zig");
 const dsv41_x3 = @import("metal_dsv41_x3.zig");
 const dsv41_xmma = @import("metal_dsv41_xmma.zig");
@@ -58,11 +59,21 @@ pub const Routes = struct {
         .{ .v = .{ .kind = .drafter, .ctl = 3 }, .name = "metal dsv41 route drafter control: the bias in the weight" },
         .{ .v = .{ .kind = .backbone, .ctl = 4 }, .name = "metal dsv41 route backbone control: a write past k" },
         .{ .v = .{ .kind = .drafter, .ctl = 4 }, .name = "metal dsv41 route drafter control: a write past k" },
-        .{ .v = .{ .plan = true }, .name = "metal dsv41 route backbone plan tf_dsv41_route_gate_plan" },
-        .{ .v = .{ .plan = true, .ctl = 1 }, .name = "metal dsv41 route backbone plan control: a higher id wins a tie" },
-        .{ .v = .{ .plan = true, .ctl = 2 }, .name = "metal dsv41 route backbone plan control: a NaN key wins" },
-        .{ .v = .{ .plan = true, .ctl = 3 }, .name = "metal dsv41 route backbone plan control: the bias in the weight" },
-        .{ .v = .{ .plan = true, .ctl = 4 }, .name = "metal dsv41 route backbone plan control: a write past k" },
+        .{ .v = .{ .plan = .g1024 }, .name = "metal dsv41 route backbone plan tf_dsv41_route_gate_plan" },
+        .{ .v = .{ .plan = .g1024, .ctl = 1 }, .name = "metal dsv41 route backbone plan control: a higher id wins a tie" },
+        .{ .v = .{ .plan = .g1024, .ctl = 2 }, .name = "metal dsv41 route backbone plan control: a NaN key wins" },
+        .{ .v = .{ .plan = .g1024, .ctl = 3 }, .name = "metal dsv41 route backbone plan control: the bias in the weight" },
+        .{ .v = .{ .plan = .g1024, .ctl = 4 }, .name = "metal dsv41 route backbone plan control: a write past k" },
+        .{ .v = .{ .kind = .drafter, .plan = .g1024 }, .name = "metal dsv41 route drafter plan tf_dsv41_route_gate_plan" },
+        .{ .v = .{ .kind = .drafter, .plan = .g1024, .ctl = 1 }, .name = "metal dsv41 route drafter plan control: a higher id wins a tie" },
+        .{ .v = .{ .kind = .drafter, .plan = .g1024, .ctl = 2 }, .name = "metal dsv41 route drafter plan control: a NaN key wins" },
+        .{ .v = .{ .kind = .drafter, .plan = .g1024, .ctl = 3 }, .name = "metal dsv41 route drafter plan control: the bias in the weight" },
+        .{ .v = .{ .kind = .drafter, .plan = .g1024, .ctl = 4 }, .name = "metal dsv41 route drafter plan control: a write past k" },
+        .{ .v = .{ .plan = .g256 }, .name = "metal dsv41 route backbone plan 256 tf_dsv41_route_gate_plan_256" },
+        .{ .v = .{ .plan = .g256, .ctl = 1 }, .name = "metal dsv41 route backbone plan 256 control: a higher id wins a tie" },
+        .{ .v = .{ .plan = .g256, .ctl = 2 }, .name = "metal dsv41 route backbone plan 256 control: a NaN key wins" },
+        .{ .v = .{ .plan = .g256, .ctl = 3 }, .name = "metal dsv41 route backbone plan 256 control: the bias in the weight" },
+        .{ .v = .{ .plan = .g256, .ctl = 4 }, .name = "metal dsv41 route backbone plan 256 control: a write past k" },
     };
 
     pub fn create(a: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, kernels: *std.ArrayList(g.Kernel), only: ?[]const u8) !Routes {
@@ -86,12 +97,17 @@ pub const Routes = struct {
 
 /// Every dsv41 suite, created and destroyed in the order main held them.
 pub const Suites = struct {
+    a: std.mem.Allocator,
+    device: mtl.Device,
+    queue: mtl.Queue,
+    route_256: bool,
     fp8: *dsv41_fp8_rows.Suite,
     fp8_mma: *dsv41_fp8_mma.Suite,
     fp8_tile: *dsv41_fp8_tile.Suite,
     topk: *dsv41_topk512.Suite,
     cand: *dsv41_cand.Suite,
     attn: *dsv41_attn.Suite,
+    dspark_attn: *dsv41_dspark_attn.Suite,
     experts: *dsv41_experts.Suite,
     x3: *dsv41_x3.Suite,
     xmma: *dsv41_xmma.Suite,
@@ -129,6 +145,8 @@ pub const Suites = struct {
         errdefer cand.destroy();
         const attn = try dsv41_attn.Suite.create(a, device, queue, kernels, only);
         errdefer attn.destroy();
+        const dspark_attn = try dsv41_dspark_attn.Suite.create(a, device, queue, kernels, only);
+        errdefer dspark_attn.destroy();
         const experts = try dsv41_experts.Suite.create(a, device, queue, kernels, only);
         errdefer experts.destroy();
         const x3 = try dsv41_x3.Suite.create(a, device, queue, kernels, only);
@@ -175,7 +193,7 @@ pub const Suites = struct {
         errdefer exl3_row.destroy();
         const exl3_rows = try dsv41_exl3_rows.Suite.create(a, device, queue, kernels, only);
         errdefer exl3_rows.destroy();
-        return .{ .fp8 = fp8, .fp8_mma = fp8_mma, .fp8_tile = fp8_tile, .topk = topk, .cand = cand, .attn = attn, .experts = experts, .x3 = x3, .xmma = xmma, .ix = ix, .engram = engram, .glue = glue, .compress = compress, .mv = mv, .mv_mma = mv_mma, .vision = vision, .hc = hc, .fold = fold, .glue_tmp = glue_tmp, .fused = fused, .fused2 = fused2, .fused3 = fused3, .fused4 = fused4, .fused5 = fused5, .glue_tmp2 = glue_tmp2, .segs = segs, .segs_ix = segs_ix, .exl3_row = exl3_row, .exl3_rows = exl3_rows };
+        return .{ .a = a, .device = device, .queue = queue, .route_256 = wanted(only, "metal dsv41 route backbone plan 256 tf_dsv41_route_gate_plan_256"), .fp8 = fp8, .fp8_mma = fp8_mma, .fp8_tile = fp8_tile, .topk = topk, .cand = cand, .attn = attn, .dspark_attn = dspark_attn, .experts = experts, .x3 = x3, .xmma = xmma, .ix = ix, .engram = engram, .glue = glue, .compress = compress, .mv = mv, .mv_mma = mv_mma, .vision = vision, .hc = hc, .fold = fold, .glue_tmp = glue_tmp, .fused = fused, .fused2 = fused2, .fused3 = fused3, .fused4 = fused4, .fused5 = fused5, .glue_tmp2 = glue_tmp2, .segs = segs, .segs_ix = segs_ix, .exl3_row = exl3_row, .exl3_rows = exl3_rows };
     }
 
     pub fn destroy(s: *Suites) void {
@@ -202,6 +220,7 @@ pub const Suites = struct {
         s.xmma.destroy();
         s.x3.destroy();
         s.experts.destroy();
+        s.dspark_attn.destroy();
         s.attn.destroy();
         s.cand.destroy();
         s.topk.destroy();
@@ -212,6 +231,9 @@ pub const Suites = struct {
 
     /// The dsv41 gates after runAll: equality, invariance and accuracy probes, and timings when asked for.
     pub fn gates(s: *Suites, io: std.Io, seed: u64, t: *g.Tally) !void {
+        if (s.route_256) {
+            t.failed += try dsv41_route.equality(s.a, s.device, s.queue, io, seed, std.c.getenv("TF_DSV41_TIME") != null);
+        }
         if (s.experts.probes.items.len > 0) t.failed += try s.experts.pipeline(seed);
         if (s.x3.probes.items.len > 0) t.failed += try s.x3.lane(seed);
         if (std.c.getenv("TF_DSV41_EXPERTS_TIME") != null) try s.experts.timing(io);

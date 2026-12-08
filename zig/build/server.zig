@@ -132,10 +132,24 @@ pub fn addTo(
             .optimize = optimize,
         }));
     }
+    m.addImport("qwen4_release", qwen4Release(b, m, target, optimize));
     if (m.import_table.get("engine_api")) |api| if (api.import_table.get("lanes")) |lanes| m.addImport("lanes", lanes);
     // a build whose engines learn hands the server their own living module; the rest read only its families
     if (m.import_table.get("living") == null) m.addImport("living", b.createModule(.{ .root_source_file = b.path("zig/src/living/living.zig"), .target = target, .optimize = optimize, .link_libc = true }));
     return j;
+}
+
+/// Qwen4's release identity: the engines' qwen4 when the build has one (a file has one module), else the file alone.
+pub fn qwen4Release(b: *std.Build, m: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    const alone = b.createModule(.{ .root_source_file = b.path("zig/src/families/qwen4/tfq_release.zig"), .target = target, .optimize = optimize });
+    const engines = m.import_table.get("native_engines") orelse return alone;
+    // Metal engines get qwen4 in the closing walk (sys.zig); wire it here as that walk would, so both share it.
+    const root = engines.root_source_file orelse return alone;
+    if (!engines.import_table.contains("qwen4") and root == .src_path and std.mem.endsWith(u8, root.src_path.sub_path, "native/metal.zig"))
+        @import("qwen4.zig").metalNative(b, engines.resolved_target orelse target, engines);
+    const family = engines.import_table.get("qwen4") orelse return alone;
+    const source = b.addWriteFiles().add("qwen4_release.zig", "pub const v2b = @import(\"qwen4\").family.tfq_release.v2b;\n");
+    return b.createModule(.{ .root_source_file = source, .target = target, .optimize = optimize, .imports = &.{.{ .name = "qwen4", .module = family }} });
 }
 
 /// Isolated server tests share the pure family limits; native servers keep the family's existing file owner.
@@ -145,6 +159,7 @@ pub fn testImports(b: *std.Build, m: *std.Build.Module, target: std.Build.Resolv
 
 /// Tool parsing and actual chat visibility checks share the aggregate's real modules.
 pub fn toolHostTests(b: *std.Build, parser: *std.Build.Module, server: *std.Build.Module, all: *std.Build.Step) void {
+    b.step("test-qwen4-release-assets-host", "Pinned Qwen4 release tokenizer assets and named refusals").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server, .filters = &.{"Qwen4 release assets:"} })).step);
     const pool_after_warmup = b.addRunArtifact(b.addTest(.{ .root_module = server, .filters = &.{ "CUDA pool after warmup:", "profile line:", "stable profile:", "capability audit: environment" } }));
     pool_after_warmup.has_side_effects = true;
     b.step("test-cuda-pool-report-host", "CUDA sizing device report and counted profile without devices").dependOn(&pool_after_warmup.step);
@@ -153,8 +168,17 @@ pub fn toolHostTests(b: *std.Build, parser: *std.Build.Module, server: *std.Buil
     const images = b.addRunArtifact(b.addTest(.{ .root_module = server, .filters = &.{ "image sequence", "image progress:", "images_generations_test." } }));
     b.step("test-images-host", "Image route counts, seeds, step streams, previews and cancellation without devices").dependOn(&images.step);
     b.step("test-serve-drafter-host", "Serve drafter selection without a device").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server, .filters = &.{"serve drafter:"} })).step);
+    const video_lanes = b.createModule(.{ .root_source_file = b.path("zig/src/core/lanes/lanes.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true });
+    const video_mod = @import("server.zig").plain(b, "zig/src/server/video_tests_root.zig", b.graph.host, .debug, video_lanes);
+    const videos_test = b.addTest(.{ .root_module = video_mod, .filters = &.{ "videos_generations_test.", "video_jobs_test.", "videos_auth_test." } });
+    const videos = b.addRunArtifact(videos_test);
+    b.step("test-videos-host", "Async video jobs: lifecycle, queue, cancellation, TTL, LRU, auth and ownership").dependOn(&videos.step);
+    b.step("check-videos-host", "Compile the async video host tests without running them").dependOn(&videos_test.step);
     testImports(b, parser, b.graph.host, .debug);
     testImports(b, server, b.graph.host, .debug);
+    const delta = b.createModule(.{ .root_source_file = b.path("zig/src/server/keepalive_delta.zig"), .target = b.graph.host, .imports = &.{.{ .name = "json", .module = b.createModule(.{ .root_source_file = b.path("zig/src/server/json.zig"), .target = b.graph.host }) }} });
+    b.step("test-keepalive-delta-host", "TF_SSE_KEEPALIVE_DELTA's chunk and pass-through, without the server or sockets").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = delta })).step);
+    b.step("test-keepalive-host", "Silent-stream keepalives: comments, pings and the opt-in empty content delta").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server, .filters = &.{"keepalive"} })).step);
     b.step("test-token-stream-host", "Native token streams, semantic anchors and cancellation without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server, .filters = &.{"token stream:"} })).step);
     b.step("test-thinking-tail-host", "Finished calls before a think close, whole and streamed without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server, .filters = &.{"thinking tail:"} })).step);
     const background = b.addRunArtifact(b.addTest(.{ .root_module = server, .filters = &.{"background Responses:"} }));
@@ -168,7 +192,7 @@ pub fn toolHostTests(b: *std.Build, parser: *std.Build.Module, server: *std.Buil
     b.step("test-limit-pins-host", "Documented request and flag limits pinned at their bounds").dependOn(&limits.step);
     const deps = b.addRunArtifact(b.addTest(.{ .root_module = server, .filters = &.{"flag deps:"} }));
     b.step("test-flag-deps-host", "Flag dependencies: needs, refusals and build gates at the CLI").dependOn(&deps.step);
-    const embedding_residency = b.addRunArtifact(b.addTest(.{ .root_module = server, .filters = &.{ "--embedding-residency accepts only", "embedding residency is forwarded only" } }));
+    const embedding_residency = b.addRunArtifact(b.addTest(.{ .root_module = server, .filters = &.{ "--embedding-residency accepts only", "embedding residency is forwarded only", "EXLR8 variant reaches" } }));
     b.step("test-embedding-residency-cli-host", "Embedding residency choices reach native CUDA requests and reject unknown values").dependOn(&embedding_residency.step);
     all.dependOn(&embedding_residency.step);
     const models = b.addRunArtifact(b.addTest(.{ .root_module = server, .filters = &.{"model discovery"} }));

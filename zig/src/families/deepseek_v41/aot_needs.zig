@@ -13,7 +13,6 @@ const triton_call = @import("triton_call.zig");
 const Config = @import("config.zig").Config;
 const ced = @import("ced.zig");
 const kvs = @import("cuda_kv.zig");
-
 pub const Param = struct { name: []const u8, constexpr: bool, nospec: bool, noalign: bool };
 pub const Fn = struct { function: []const u8, params: []Param };
 pub const Sigs = std.json.ArrayHashMap([]Fn);
@@ -150,8 +149,8 @@ fn paramOf(f: *const Fn, name: []const u8) ?Param {
 // -- the served config's programs ---------------------------------------------------------------------------------
 
 fn envInt(name: [:0]const u8, default: i64) !i64 {
-    const v = std.c.getenv(name) orelse return default;
-    return std.fmt.parseInt(i64, std.mem.span(v), 10);
+    const v = @import("sys").environment.Process.get(.{}, name) orelse return default;
+    return std.fmt.parseInt(i64, v, 10);
 }
 
 fn envOn(name: [:0]const u8, default: bool) !bool {
@@ -180,6 +179,7 @@ pub const Served = struct {
         try @import("env_validate.zig").startup();
         const knobs = @import("serve_knobs.zig");
         var o: block.Options = .{ .world = @intCast(try envInt("TF_TP_WORLD", 2)), .rank = @intCast(try envInt("TF_TP_RANK", 0)), .r1 = (try knobs.r1(&knobs.env)) };
+        o.trace = (try @import("layer_hash.zig").prefixPath(knobs.env("TF_DSV41_LAYER_HASH"))) != null;
         if (try @import("sys").environment.read(?f64, "TF_DSV41_EXPERT_TOPP", null)) |v| o.expert_topp = v;
         o.limit = try @import("sys").environment.read(i64, "TF_DSV41_CONTEXT", o.limit);
         o.rope_rows = o.limit + 2048;

@@ -230,6 +230,7 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
         .{ .name = "tf-lfm3-vision", .path = "zig/tests/lfm3_vision.zig", .about = "LFM3-VL native tower and projector outputs" },
         .{ .name = "tf-lfm3-exact", .path = "zig/tests/lfm3_exact.zig", .about = "LFM3 prompt, window, snapshot and concurrent cache equality" },
         .{ .name = "tf-lfm3-profile", .path = "zig/tests/lfm3_profile.zig", .about = "LFM3 calibrated GPU class costs with final-logit byte identity" },
+        .{ .name = "tf-lfm3-range-bench", .path = "zig/tests/lfm3_range_bench.zig", .about = "LFM3 synthetic range-repair byte equality and A-B-B-A timing" },
         .{ .name = "tf-lfm3-dual-project", .path = "zig/tests/lfm3_dual_project.zig", .about = "Actual checkpoint paired projection byte comparison" },
         .{ .name = "tf-lfm3-draw-tune", .path = "zig/tests/lfm3_draw_tune.zig", .about = "Diagnostic exact CPU greedy reduction timing" },
         .{ .name = "tf-lfm3-row-tune", .path = "zig/tests/lfm3_row_tune.zig", .about = "Diagnostic byte-preserving single-row projection launch sweep" },
@@ -256,6 +257,7 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
         .{ .name = "tf-segments-probe", .path = "zig/tests/segments_probe.zig", .about = "A two-segment chunk behind a held first queue: the GPU watchdog without the probe, a pass with it" },
         .{ .name = "tf-weight-read-check", .path = "zig/tests/weight_read_check.zig", .about = "Check native file reads and failed-read cleanup", .c_source = "zig/tests/pread_fault.c" },
         .{ .name = "tf-glm-run", .path = "zig/tests/glm_run.zig", .about = "GLM-5.3-Flash greedy replies at each draft depth against depth 0 and reference tokens" },
+        .{ .name = "tf-glm-drafts", .path = "zig/tests/glm_drafts.zig", .about = "GLM-5.3-Flash drafted replies against plain ones, greedy and sampled, generate and served slots, on the checkpoint" },
         .{ .name = "tf-glm-vision", .path = "zig/tests/glm_vision.zig", .about = "GLM-5.3-Flash's image tower on an image or a reference dump's patches, compared with the dump" },
         .{ .name = "tf-glm-video", .path = "zig/tests/glm_video.zig", .about = "GLM-5.3-Flash's video preparation on a clip (libtfvideo), written for tools/zig/glm_video_fixtures.py" },
         .{ .name = "tf-qwen-vision", .path = "zig/tests/qwen_vision.zig", .about = "The Qwen-VL tower on picture files: patches, grids and merged rows written for a float32 reference" },
@@ -291,6 +293,7 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
             .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "tensorfold", .module = engine }, .{ .name = "core", .module = engine }, .{ .name = "cluster", .module = cluster }, .{ .name = "kernel_sources", .module = sources }, .{ .name = "native_engines", .module = engines }, .{ .name = "engine_api", .module = api }, .{ .name = "tokenizer", .module = tokenizer }, exlr8_build.cliImport(b, target, optimize, engine) },
         });
         if (std.mem.eql(u8, p.name, "tensorfold")) mod.addImport("glm_tfq3_check", engine);
+        if (std.mem.eql(u8, p.name, "tf-lfm3-range-bench")) mod.addImport("contract", contract_build.module(b, target, optimize));
         if (p.c_source) |file| {
             mod.addCSourceFile(.{ .file = b.path(file), .flags = &.{"-std=c11"} });
         }
@@ -335,6 +338,15 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     const run_cli_tests = b.addRunArtifact(cli_tests);
     test_step.dependOn(&run_cli_tests.step);
     b.step("test-cli", "The checkpoint CLI's host tests").dependOn(&run_cli_tests.step);
+    const plan_tests = b.createModule(.{ .root_source_file = b.path("zig/src/cli/metal_plan_host.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true });
+    for (cli_tests.root_module.import_table.keys(), cli_tests.root_module.import_table.values()) |name, module| plan_tests.addImport(name, module);
+    const plan_step = b.step("test-metal-plan-host", "Metal plan and serve admission agreement without shaders");
+    plan_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = plan_tests, .filters = &.{"plan:"} })).step);
+    const plan_reports = b.createModule(.{ .root_source_file = b.path("zig/src/native/metal_plan_test.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true });
+    for (engines.import_table.keys(), engines.import_table.values()) |name, module| plan_reports.addImport(name, module);
+    @import("qwen4.zig").metalNative(b, target, plan_reports);
+    plan_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = plan_reports, .filters = &.{"plan:"} })).step);
+    plan_step.dependOn(&b.top_level_steps.get("test-qwen4-metal-plan-host").?.step);
 
     // The core lane, shared-context and Qwen3.8-27B programs and host tests.
     qwen27_build.targets(b, target, optimize, metal, sources, engine, lanes, mods.qwen27, test_step);
@@ -465,6 +477,9 @@ pub fn metalEngineModules(b: *std.Build, target: std.Build.ResolvedTarget, optim
         .link_libc = true,
         .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "kernel_sources", .module = sources }, .{ .name = "nemotron_draft_ids", .module = draft_ids }, .{ .name = "lanes", .module = lanes }, .{ .name = "fabric", .module = fabric }, .{ .name = "living", .module = living } },
     });
+    // the DeepSeek V4.1 Metal files shared with its package reach the EXL3 kernels as `@import("core").exl3_projection`
+    engine.addImport("core", engine);
+    engine.addImport("exl3_proj", engine);
     const api = b.createModule(.{ .root_source_file = b.path("zig/src/core/engine_api.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{.{ .name = "lanes", .module = lanes }} });
     engine.addImport("engine_api", api);
     engine.addImport("inkling2_metal", inkling2_metal);
@@ -476,6 +491,7 @@ pub fn metalEngineModules(b: *std.Build, target: std.Build.ResolvedTarget, optim
     engine.addImport("inkling2_small_ops_plan", inkling2_small_ops_plan);
     engine.addImport("engram_hash_core", b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/engram_hash.zig"), .target = target, .optimize = optimize }));
     engine.addImport("config_number", b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/config_number.zig") }));
+    @import("lfm3_metal.zig").addImports(b, engine); // the shared LFM3 admission's two imported names
     return .{ .metal = metal, .lanes = lanes, .fabric = fabric, .sources = sources, .engine = engine, .living = living, .qwen27 = qwen27_build.engineModules(b, target, metal, sources, engine) };
 }
 

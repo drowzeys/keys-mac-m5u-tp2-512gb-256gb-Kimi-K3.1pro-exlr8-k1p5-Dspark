@@ -2,11 +2,11 @@
 
 **Run the full 93-layer 2.8-trillion-parameter `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` Mixture-of-Experts model (896 routed experts/layer, top-16 + shared expert, 70 KDA + 23 MLA/DSA sparse layers) natively across a 512 GB + 256 GB M5 Ultra Mac Studio pair (`TP=2` over 4× Thunderbolt 5 RDMA) with lossless Rank-0 local [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) speculative decoding, TP=2 exact prefix caching, and Apple M5 `simdgroup_bfloat8x8` MMA prefill in TensorFold's native Metal engine — up to `36.22 tok/s` refactor, `32.87 tok/s` Python codegen, `25.10 tok/s` reasoning, `24.54–31.0 tok/s` prose/agent decode, `84.3 tok/s` cold prefill (`2.43×` vs `v1.1` on 13.9K agent prompts), `0.95–3.19 s` cached Turn 2+ / `/new` TTFT (`99.8%` prefix hit), and `6.2 s` warm load time.**
 
-Prebuilt zero-build macOS ARM64 binaries (`tensorfold-native`, `tf-k3-pair-test`, `tf-k3-exlr8-check`) are attached in Release [`v1.2`](https://github.com/drowzeys/keys-mac-m5u-tp2-512gb-256gb-Kimi-K3.1pro-exlr8-k1p5-Dspark/releases/tag/v1.2) so you can serve immediately without installing Zig or Xcode.
+Prebuilt zero-build macOS ARM64 binaries (`tensorfold-native` **1.4.0**, `tf-k3-pair-test`, `tf-k3-exlr8-check`) are attached in Release [`v1.3`](https://github.com/drowzeys/keys-mac-m5u-tp2-512gb-256gb-Kimi-K3.1pro-exlr8-k1p5-Dspark/releases/tag/v1.3) (rebased onto upstream **TensorFold `v1.4.0`** with full Qwen4-35B-A3B, DeepSeek-V4.1, Gemma 4, Inkling 2 EXL3, and Metal/API updates) so you can serve immediately without installing Zig or Xcode.
 
 ---
 
-## Verified Live OpenAI API Server Benchmarks (`tensorfold-native` `v1.2`, 93 Layers, Asymmetric `512 GB + 256 GB` TP=2)
+## Verified Live OpenAI API Server Benchmarks (`tensorfold-native` `1.4.0` / recipe `v1.3`, 93 Layers, Asymmetric `512 GB + 256 GB` TP=2)
 
 **Hardware**: Mac A (`512 GB` M5 Ultra, Rank 0: `16/24` routed halves + `3.22 GiB` local Q8-backbone/Q4-head DSpark drafter) + Mac B (`256 GB` M5 Ultra, Rank 1: `8/24` routed halves + `48`-half K2.0 shared expert), bonded over **4× Thunderbolt 5 RDMA (`mcdma-fabric`)**.  
 **Checkpoints**: [`kindlingai/Kimi-K3.1-Pro-exlr8-k1p5`](https://huggingface.co/kindlingai/Kimi-K3.1-Pro-exlr8-k1p5) (EXLR8 v4 `pmul1x-f16`, K1.5 routed + K2.0 shared, quantized Q4/Q8 dense) + [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) (5L Qwen3 GQA + Markov rank-512 + confidence head, Rank 0 only).
@@ -89,10 +89,10 @@ Run on **Mac A (512 GB)**:
 git clone https://github.com/drowzeys/keys-mac-m5u-tp2-512gb-256gb-Kimi-K3.1pro-exlr8-k1p5-Dspark.git
 cd keys-mac-m5u-tp2-512gb-256gb-Kimi-K3.1pro-exlr8-k1p5-Dspark
 
-# Downloads prebuilt macOS ARM64 binaries from v1.2, stages to Mac B, and serves on :8050 with 128K ctx, 12 GiB prefix cache & memguard.py
+# Downloads prebuilt macOS ARM64 binaries from v1.3 (TensorFold 1.4.0), stages to Mac B, and serves on :8050 with 128K ctx, 12 GiB prefix cache & memguard.py
 ./kimi/oneshot-kimi.sh --peer USER@MAC_B --run serve
 
-# Upgrading an existing v1.1 install in-place:
+# Upgrading an existing v1.1/v1.2 install in-place:
 ./kimi/oneshot-kimi.sh --peer USER@MAC_B --update --run serve
 ```
 

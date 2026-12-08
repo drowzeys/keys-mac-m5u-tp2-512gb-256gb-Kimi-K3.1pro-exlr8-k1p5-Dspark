@@ -40,9 +40,14 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     if (page_tokens > 0 and (o.tp != 1 or o.slide or captured != null)) return error.FlashNextPagesUnsupported;
     // pending DeltaNet rows run on one GPU only: TF_FLASHNEXT_KEEP_LATE=1 with tensor parallel is refused
     const Draft = @import("cuda_mtp_draft.zig").Draft;
-    const late_fits = o.tp == 1;
+    // Each extra loop slot keeps a log unless TF_FLASHNEXT_LOOP_LATE=0 selects partial keep.
+    const late_fits = @import("cuda_loop_graphs.zig").lateFits(o.tp, o.loop_adapter != null, o.loop_passes, @import("cuda_loop_graphs.zig").lateOn());
     if (Draft.lateWanted() == true and !late_fits) return error.FlashNextKeepLateUnsupported;
     Draft.late_on = (Draft.lateWanted() orelse true) and late_fits;
+    // TF_CUDA_CARVEOUT=1: the card or the daemon opens before any load, so a refusal costs no weights
+    const carve = @import("cuda_carve.zig");
+    const carveout = try carve.open(gpa, ctx, o.tp); // null when off; the engine owns it once its plan is set
+    errdefer if (carveout) |c| carve.close(gpa, c);
     const driver: *cuda.Driver = @constCast(ctx.d);
     const own = try gpa.create(Cuda);
     errdefer gpa.destroy(own);
@@ -88,6 +93,9 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     errdefer if (own.vision) |v| v.deinit();
     // the pass's scratch for a full chunk, once for the engine (every prompt, window, round and head pass)
     _ = try own.engine.reserve(@max(@min(o.context, own.engine.chunk), if (o.slide) @as(usize, @import("cuda_train.zig").pack_rows) else 0));
+    // --loop-adapter: the overlay on the device, refused beside what its passes cannot keep; each stream its own caches
+    if (o.loop_adapter) |path| own.engine.loop = try @import("cuda_loop.zig").attach(own.engine, path, o.loop_passes, .{ .drafts = o.drafts, .tp = o.tp, .slide = o.slide, .paging = page_tokens > 0, .decode_graph = @import("cuda_round_graph.zig").enabled(), .pockets = own.engine.pockets.mask() != 0 });
+    if (own.engine.loop != null) own.parts.on = false;
     // the MTP head unless --no-drafts (TF_FLASHNEXT_DRAFTS and _CONFIDENCE: the chain's rule, 6 and -0.4)
     if (o.drafts and (o.tp == 1 or o.rank == 0)) {
         own.head = try mtp.Head.init(gpa, io, driver, &own.stream, dir, e.widths);
@@ -119,13 +127,22 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     // a shared round's or a shared verify's scores: up to a drafting round's rows (facts' batch_rows)
     own.logits = try cuda.DeviceBuffer.alloc(driver, @max(round_streams, mtp.round_rows) * prompt.vocabulary * 2);
     errdefer own.logits.free();
+    // the lane allocator's prices, timed now on scratch streams: windows, shared passes and a chained draft step
+    const lane_costs = @import("cuda_lane_costs.zig");
+    if (own.head != null and own.ranks == null and lane_costs.pricesOn()) {
+        if (lane_costs.measureCuda(@TypeOf(own.tri()), gpa, io, ctx, driver, &own.stream, own.tri(), own.engine, own.head.?, own.logits.ptr, mode, o.one_stream)) |prices| {
+            own.prices = prices;
+            std.log.info("flashnext: lane prices: a window {d:.2} .. {d:.2} ms at 1 .. {d} rows, a shared pass {d:.2} ms at {d} rows, a chained draft {d:.2} ms", .{ prices.window[0].ms, prices.window[prices.windows - 1].ms, prices.windows, prices.shared[prices.shareds - 1].ms, prices.shareds, prices.step_ms });
+        } else |err| std.log.warn("flashnext: lane prices not measured ({s}); rounds keep the unpriced max width", .{@errorName(err)});
+    }
     own.lanes = .empty;
     own.next = 0;
     if (o.slide) own.lay = try @import("cuda_slide.zig").layoutOf(gpa, io, dir);
     const own_seq_bytes = try prompt.seqBytesPaged(window, try @import("cuda_pages.zig").pageTest(), own.engine.heads);
-    var stream_bytes = own_seq_bytes;
+    var stream_bytes = own_seq_bytes + @import("cuda_loop.zig").streamBytes(own.engine.loop, window, own.engine.heads);
     if (own.head) |h| {
         stream_bytes += mtp.Draft.bytes(window, h.ids.len, own.engine.chunk, own.engine.heads);
+        stream_bytes += @import("cuda_loop_draft.zig").Extra.bytes(own.engine.loop, mtp.Draft.Layout.of(own.engine.heads), mtp.Draft.late());
     } else if (o.drafts and o.tp == 2) stream_bytes += mtp.Draft.bytes(window, 1, own.engine.chunk, own.engine.heads);
     if (o.vision) |v| stream_bytes += @as(usize, v.image_tokens) * @import("cuda_prompt_wt.zig").dims * 2 + 16 * o.context;
     if (page_tokens > 0) {
@@ -137,6 +154,15 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     if (own.ranks) |r| try load_cache.finishAfter(.{ r, std.math.maxInt(u64) }, ranks.Session.room) else load_cache.finish();
     // the weights are in: the n-gram table into the page cache behind them, so the first prompt finds its rows in RAM
     own.engine.ngram.warm();
+    // the carveout's planes: counted out of the first window unless another cache may hold them (slide, page tests)
+    var carved_bytes: u64 = 0;
+    if (carveout) |c| {
+        const plan = carve.Plan.of(c, window, own.engine.heads);
+        const others = o.slide or try @import("cuda_pages.zig").pageTest() > 0 or (page_tokens > 0 and @import("cuda_kv_lanes.zig").pagedOnly());
+        if (!others) carved_bytes = carve.kept(plan.n, window, own.engine.heads);
+        plan.log(window, carved_bytes);
+        own.engine.carve = plan; // last: nothing after it fails, so the errdefer never closes the engine's
+    }
     var facts = own.facts();
     if (own.head != null) facts.draft_kv = .{ .bytes = 2 * @import("cuda_seq_bytes.zig").kvBytes(window, .full), .dtype = .bf16, .scope = .stream_limit };
     return .{
@@ -147,6 +173,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         .rows = if (own.head != null) @intCast(mtp.window()) else 2,
         .prompt_rows = @intCast(own.engine.chunk),
         .stream_bytes = stream_bytes,
+        .carved_bytes = carved_bytes,
         .ctx = own,
         .deinit = F.release,
         .learns = if (o.slide) own else null,

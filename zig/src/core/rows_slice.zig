@@ -7,6 +7,7 @@ const file = @import("rows_file.zig");
 const chain = @import("rows_chain.zig");
 const sync = @import("rows_write_sync.zig");
 const io = @import("rows_io.zig");
+const pin = @import("rows_pin.zig");
 const Rows = store.Rows;
 const dirs = @import("lanes").learned_dirs;
 
@@ -24,6 +25,7 @@ pub const Active = struct {
     wants: []sync.Want,
     own: []image.Range,
     next: usize = 0,
+    waited: bool = false, // counted once in `counts.waited`, queued or mid-gather
 };
 
 /// A queued save held back by a live same-name write, retried once that job resolves.
@@ -61,14 +63,14 @@ fn mib(bytes: u64) u64 {
 }
 
 /// Room for the plan clause at worst-case u64 permits.
-pub const plan_len = 256;
+pub const plan_len = 320;
 
 /// Startup clause naming the write-behind staging permits.
 pub fn formatHostPlan(r: *const Rows, buf: []u8) []const u8 {
     if (!wholeImageStaging(r)) {
-        return std.fmt.bufPrint(buf, "staging permits up to {d} MiB host RAM; one file over the sliced cap may go alone in its pool, and retained restore scratch is extra", .{mib(r.staging_bytes)}) catch "";
+        return std.fmt.bufPrint(buf, "staging permits up to {d} MiB host RAM, shared by every save, one gathering at a time; one file over the sliced cap may go alone in its pool, and retained restore scratch is extra", .{mib(r.staging_bytes)}) catch "";
     }
-    return std.fmt.bufPrint(buf, "staging permits up to {d} MiB host RAM ({d} MiB sliced + {d} MiB {s}; one file over the sliced cap may go alone in its pool, and retained restore scratch is extra)", .{
+    return std.fmt.bufPrint(buf, "staging permits up to {d} MiB host RAM, shared by every save, one gathering at a time ({d} MiB sliced + {d} MiB {s}; one file over the sliced cap may go alone in its pool, and retained restore scratch is extra)", .{
         mib(hostBytes(r)),
         mib(r.staging_bytes),
         mib(evictionAllowance(r)),
@@ -91,7 +93,7 @@ pub fn ensureWorker(r: *Rows) !*io.Worker {
 }
 
 fn overCap(r: *const Rows, bytes: u64) u64 {
-    const others = dirs.totalOthers(r.root, r.dir) catch return 0;
+    const others = if (r.reclaim_others) dirs.totalOthers(r.root, r.dir) catch return 0 else 0;
     return (others +| r.held() +| bytes) -| r.cap;
 }
 
@@ -190,6 +192,7 @@ pub fn start(r: *Rows, prepared: *const sync.Job) !void {
     act.* = .{ .job = j, .entry = e, .parts = parts_copy, .wants = need_wants, .own = own_copy };
     w.submitSliced(j);
     r.sliced.active = act;
+    pin.pinEntry(e);
 }
 
 /// Gather at least one file of the active sliced job, continuing until `budget_ns` elapses or the permit fills.
@@ -239,7 +242,11 @@ fn gatherOne(r: *Rows, act: *Active) StepOutcome {
         break :blk block_ranges.items;
     } else act.own;
     const payload_len = image.total(ranges);
-    if (!w.chargeFile(payload_len)) return .full;
+    if (!w.chargeFile(payload_len)) {
+        if (!act.waited) r.counts.waited += 1; // the permit is full of earlier files: this save waits its turn
+        act.waited = true;
+        return .full;
+    }
     const payload: []u8 = if (payload_len > 0) w.payload_alloc.alloc(u8, @intCast(payload_len)) catch {
         w.releaseCharge(payload_len);
         abandon(r, error.OutOfMemory);
@@ -295,6 +302,7 @@ pub fn onReaped(r: *Rows, j: *io.Job) void {
 pub fn clearActive(r: *Rows) void {
     const act = r.sliced.active orelse return;
     r.sliced.active = null;
+    pin.unpinEntry(act.entry);
     r.gpa.free(act.parts);
     r.gpa.free(act.wants);
     r.gpa.free(act.own);

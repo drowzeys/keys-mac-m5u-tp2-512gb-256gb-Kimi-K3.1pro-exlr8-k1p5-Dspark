@@ -144,7 +144,8 @@ pub const Bridge = struct {
             .skip = skip,
             .cut = cut,
             .output_f32 = output_f32,
-            .phase = if (prompt) .prefill else .decode,
+            // More rows than one 16-row block is the wide slot's dispatch in any pass: main runs one key for both.
+            .phase = if (my.exact.wideSlot(prompt, rows)) .prefill else .decode,
             .external_sums = external_sums,
         };
         return b.myelin.observeAndDispatch(key, rows, long_prompt, .{ .w = w, .sb = sb }, baseline);
@@ -307,7 +308,7 @@ pub const Bridge = struct {
 };
 
 fn registerLinear(myelin: *my.Myelin, lin: q.projection.Linear) void {
-    if (lin.raw != null or lin.runs.len > 0) return;
+    if (lin.exlr8 != null or lin.raw != null or lin.runs.len > 0) return;
     if ((lin.bits != 4 and lin.bits != 8) or lin.group != 64) return;
     myelin.registerWeight(
         lin.n,

@@ -280,6 +280,19 @@ pub const Worker = struct {
         return j.abandoned.load(.acquire) or (j.done.load(.acquire) and j.failure != null);
     }
 
+    /// Longest position among live current-generation jobs matching `matchFn` (must be lock-free and non-blocking).
+    pub fn longestMatching(w: *Worker, ctx: anytype, comptime matchFn: fn (@TypeOf(ctx), u32, []const u32, []const Span, []const u32) bool) ?u32 {
+        w.lock();
+        defer w.mutex.unlock();
+        const generation = w.generation.load(.acquire);
+        var best: ?u32 = null;
+        for (w.slots) |s| if (s) |j| if (j.generation == generation and !lost(j)) {
+            if (best != null and j.at <= best.?) continue;
+            if (matchFn(ctx, j.at, j.tokens, j.spans, j.starts)) best = j.at;
+        };
+        return best;
+    }
+
     fn lists(j: *const Job, stem: chain.Stem) bool {
         for (j.wants) |want| if (std.mem.eql(u8, want.name[0..16], &stem)) return true;
         return false;
@@ -458,6 +471,13 @@ pub fn nowNs() i128 {
 pub fn wallMs() i64 {
     var t: platform.c.timespec = undefined;
     _ = platform.c.clock_gettime(platform.c.CLOCK.REALTIME, &t);
+    return @as(i64, @intCast(t.sec)) * 1000 + @divTrunc(@as(i64, @intCast(t.nsec)), 1_000_000);
+}
+
+/// Monotonic clock, ms: deadlines measure this — a wall clock set back would postpone a confidential keep's expiry.
+pub fn monoMs() i64 {
+    var t: platform.c.timespec = undefined;
+    _ = platform.c.clock_gettime(platform.c.CLOCK.MONOTONIC, &t);
     return @as(i64, @intCast(t.sec)) * 1000 + @divTrunc(@as(i64, @intCast(t.nsec)), 1_000_000);
 }
 

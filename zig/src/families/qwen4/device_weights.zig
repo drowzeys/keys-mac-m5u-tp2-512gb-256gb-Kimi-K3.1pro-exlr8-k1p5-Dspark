@@ -6,11 +6,29 @@ const Reader = @import("reader.zig").Reader;
 const wo = @import("core").weight_only;
 const st = @import("core").safetensors;
 const quant = @import("core").quant;
+const embed = @import("input_embedding.zig");
 
 pub fn centeredNorm(name: []const u8) bool {
-    for ([_][]const u8{ ".hc_norm.weight", ".q_norm.weight", ".k_norm.weight", ".q_layernorm.weight", ".k_layernorm.weight", ".norm_key.weight", ".norm_query.weight", ".norm_conv.weight" }) |tail|
+    for ([_][]const u8{ ".pre_fc_norm_embedding.weight", ".pre_fc_norm_hidden.weight", ".hc_norm.weight", ".q_norm.weight", ".k_norm.weight", ".q_layernorm.weight", ".k_layernorm.weight", ".norm_key.weight", ".norm_query.weight", ".norm_conv.weight" }) |tail|
         if (std.mem.endsWith(u8, name, tail)) return true;
     return false;
+}
+
+/// The shard of a packed table holding row `id`; `first` is shard_0, whose row count every shard shares.
+pub fn packedShard(first: st.Tensor, id: usize, len: usize, parts: usize) !usize {
+    if (first.rank != 2 or first.shape[0] == 0 or first.shape[1] != len) return error.Qwen4MoeTableShardShape;
+    const shard_id = id / first.shape[0];
+    if (shard_id >= parts) return error.Qwen4LookupShape;
+    return shard_id;
+}
+
+/// Row `id`'s stored bytes in `part`, the shard `packedShard` named for it.
+pub fn shardRow(first: st.Tensor, part: st.Tensor, id: usize, len: usize) ![]const u8 {
+    if (part.rank != 2 or part.shape[0] != first.shape[0] or part.shape[1] != len) return error.Qwen4MoeTableShardShape;
+    const width = try std.math.mul(usize, len, part.dtype.size());
+    const start = try std.math.mul(usize, id % first.shape[0], width);
+    if (start > part.bytes.len or width > part.bytes.len - start) return error.Qwen4MoeTableShardShape;
+    return part.bytes[start..][0..width];
 }
 
 /// B.upload finishes its host copy before returning. The owner drains all inference work before releasing buffers.
@@ -34,27 +52,91 @@ pub fn Placed(comptime B: type) type {
         dummy: B.Buffer = undefined,
         bytes: u64 = 0,
         dry: bool = true,
+        input: embed.Held(B) = .{},
+        embedding_bytes: embed.Bytes = .{},
+        /// The text model, or the MTP draft head (whose tensors plain decoding never places).
+        pub const Part = enum { model, mtp };
+        fn walk(self: *Self, part: Part, problem: *cfg.Problem) !void {
+            const r = self.reader;
+            return switch (part) {
+                .model => schema.walkLayout(self.c, r.namespace, r.stats.packed_ple, r.stats.shared_expert, self, problem),
+                .mtp => schema.walkMtp(self.c, self, problem),
+            };
+        }
         pub fn measure(a: std.mem.Allocator, reader: *Reader, c: *const cfg.Config, problem: *cfg.Problem) !u64 {
+            return measurePart(a, reader, c, .model, problem);
+        }
+        pub fn measurePart(a: std.mem.Allocator, reader: *Reader, c: *const cfg.Config, part: Part, problem: *cfg.Problem) !u64 {
             var out: Self = .{ .a = a, .storage = .init(a), .backend = undefined, .reader = reader, .c = c };
             defer out.storage.deinit();
             try out.addBytes(4);
-            try schema.walkLayout(c, reader.namespace, reader.stats.packed_ple, reader.stats.shared_expert, &out, problem);
+            try out.walk(part, problem);
             return out.bytes;
         }
         pub fn open(a: std.mem.Allocator, backend: *B, reader: *Reader, c: *const cfg.Config, budget: u64, problem: *cfg.Problem) !Self {
+            return openFor(a, backend, reader, c, budget, .auto, problem);
+        }
+        pub fn measureFor(a: std.mem.Allocator, reader: *Reader, c: *const cfg.Config, mode: embed.Residency, problem: *cfg.Problem) !embed.Summary {
+            if (comptime !@hasDecl(B, "Mapped")) if (mode == .host) return problem.reject("--embedding-residency host: backend has no mapped-host storage");
+            const embedding = try embed.measure(B, reader, c, mode, problem);
+            const extra = if (mode == .device and !c.tie_embeddings) embedding.device else 0;
+            return .{ .device = try std.math.add(u64, try measure(a, reader, c, problem), extra), .embedding = embedding };
+        }
+        pub fn openFor(a: std.mem.Allocator, backend: *B, reader: *Reader, c: *const cfg.Config, budget: u64, mode: embed.Residency, problem: *cfg.Problem) !Self {
+            return openPartFor(a, backend, reader, c, .model, budget, mode, problem);
+        }
+        pub fn openPart(a: std.mem.Allocator, backend: *B, reader: *Reader, c: *const cfg.Config, part: Part, budget: u64, problem: *cfg.Problem) !Self {
+            return openPartFor(a, backend, reader, c, part, budget, .auto, problem);
+        }
+        fn openPartFor(a: std.mem.Allocator, backend: *B, reader: *Reader, c: *const cfg.Config, part: Part, budget: u64, mode: embed.Residency, problem: *cfg.Problem) !Self {
             var out: Self = .{ .a = a, .storage = .init(a), .backend = backend, .reader = reader, .c = c };
             errdefer out.drop();
+            if (part == .model) {
+                out.embedding_bytes = try embed.measure(B, reader, c, mode, problem);
+                if (comptime !@hasDecl(B, "Mapped")) if (mode == .host) return problem.reject("--embedding-residency host: backend has no mapped-host storage");
+            }
             // The whole path is counted before the first device allocation, including widened scalar vectors.
             try out.addBytes(4);
-            try schema.walkLayout(c, reader.namespace, reader.stats.packed_ple, reader.stats.shared_expert, &out, problem);
+            try out.walk(part, problem);
+            const added = part == .model and mode == .device and !c.tie_embeddings;
+            if (added) try out.addBytes((try embed.weight(reader)).bytes.len);
             if (out.bytes > budget) return error.Qwen4WeightsDoNotFit;
             const expected = out.bytes;
             out.bytes = 0;
             out.dry = false;
             out.dummy = try out.put(&.{ 0, 0, 0, 0 });
-            try schema.walkLayout(c, reader.namespace, reader.stats.packed_ple, reader.stats.shared_expert, &out, problem);
+            try out.walk(part, problem);
+            if (part == .model) {
+                var key: [256]u8 = undefined;
+                const tied: ?B.Buffer = if (c.tie_embeddings) out.matrices.get(try std.fmt.bufPrint(&key, "{s}embed_tokens", .{reader.namespace.prefix()})).?.weight else null;
+                out.input = try embed.Held(B).open(backend, reader, mode, tied, problem);
+                if (added) try out.addBytes((try embed.weight(reader)).bytes.len);
+            }
             if (out.bytes != expected) return error.Qwen4PlacementChanged;
             return out;
+        }
+        fn stack(self: *Self, name: []const u8, want: schema.Want) !void {
+            const t = try self.reader.get(name);
+            const experts = want.shape.dims[0];
+            const rows = want.shape.dims[1];
+            const k = want.shape.dims[2];
+            const fused = rows == 2 * self.c.intermediate and k == self.c.hidden;
+            const parts: usize = if (fused) 2 else 1;
+            const n = rows / parts;
+            const bytes = n * k * 2;
+            if (t.bytes.len != experts * parts * bytes) return error.Qwen4ExpertStackShape;
+            const mem = self.storage.allocator();
+            for (0..experts) |e| for (0..parts) |j| {
+                const slice = t.bytes[(e * parts + j) * bytes ..][0..bytes];
+                if (self.dry) {
+                    try self.addBytes(bytes);
+                    continue;
+                }
+                const key = if (fused) try std.fmt.allocPrint(mem, "{s}.{d}.{s}", .{ name, e, if (j == 0) "gate" else "up" }) else try std.fmt.allocPrint(mem, "{s}.{d}", .{ name, e });
+                const p: wo.Params = .{ .rows = 1, .n = @intCast(n), .k = @intCast(k), .format = .bf16, .group = 64, .scale_kind = .bf16, .global_scale = 1 };
+                _ = try wo.validate(p);
+                try self.matrices.put(mem, key, .{ .weight = try self.put(slice), .scales = self.dummy, .biases = self.dummy, .params = p });
+            };
         }
         fn addBytes(self: *Self, len: usize) !void {
             self.bytes = try std.math.add(u64, self.bytes, try B.allocationBytes(len));
@@ -80,6 +162,7 @@ pub fn Placed(comptime B: type) type {
         }
         pub fn take(self: *Self, name: []const u8, want: schema.Want) !void {
             if (want.role == .integer_vector or want.role == .fp8_table or want.role == .bf16_table or want.role == .table_scale) return;
+            if (want.role == .expert_stack) return self.stack(name, want);
             if (want.role == .embedding and !(self.c.tie_embeddings and std.mem.endsWith(u8, name, "embed_tokens"))) return;
             const mem = self.storage.allocator();
             if (want.role != .matrix and want.role != .embedding) {
@@ -133,20 +216,38 @@ pub fn Placed(comptime B: type) type {
             _ = try wo.validate(p);
             try self.matrices.put(mem, try mem.dupe(u8, name), .{ .weight = weight, .scales = scale, .biases = biases, .params = p });
         }
+        fn packedTable(self: *Self, name: []const u8) bool {
+            return self.c.experts > 0 and std.mem.endsWith(u8, name, ".ngram_embedding");
+        }
+        /// Row `id` of a packed table: its shard and the row's stored bytes there.
+        fn packedRow(self: *Self, name: []const u8, id: usize, len: usize) !struct { part: st.Tensor, row: []const u8 } {
+            const first = try self.tensor(name, "shard_0.weight");
+            const shard_id = try packedShard(first, id, len, self.c.ngram_parts);
+            var buf: [96]u8 = undefined;
+            const part = try self.tensor(name, try std.fmt.bufPrint(&buf, "shard_{d}.weight", .{shard_id}));
+            return .{ .part = part, .row = try shardRow(first, part, id, len) };
+        }
+        /// The stored bytes `lookup` reads for row `id` where they are one range (packed shards, BF16, FP8); else null.
+        pub fn rowBytes(self: *Self, name: []const u8, id: usize, len: usize, problem: *cfg.Problem) !?[]const u8 {
+            if (self.packedTable(name)) return (try self.packedRow(name, id, len)).row;
+            const w = try self.tensor(name, "weight");
+            if (w.rank != 2 or id >= w.shape[0] or w.shape[1] != len) return null;
+            const size: usize = switch ((try self.c.quant.of(name, problem)).format) {
+                .bf16 => 2,
+                .fp8 => 1,
+                else => return null,
+            };
+            const width = try std.math.mul(usize, len, size);
+            const start = try std.math.mul(usize, id, width);
+            if (start > w.bytes.len or width > w.bytes.len - start) return null;
+            return w.bytes[start..][0..width];
+        }
         /// The checkpoint's row is a lookup, not a projection: only the selected row is decoded and staged.
         pub fn lookup(self: *Self, name: []const u8, id: usize, out: []u16, problem: *cfg.Problem) !void {
-            if (self.c.experts > 0 and std.mem.endsWith(u8, name, ".ngram_embedding")) {
-                const first = try self.tensor(name, "shard_0.weight");
-                if (first.rank != 2 or first.shape[0] == 0 or first.shape[1] != out.len) return error.Qwen4MoeTableShardShape;
-                const shard_id = id / first.shape[0];
-                if (shard_id >= self.c.ngram_parts) return error.Qwen4LookupShape;
-                var buf: [96]u8 = undefined;
-                const part = try self.tensor(name, try std.fmt.bufPrint(&buf, "shard_{d}.weight", .{shard_id}));
-                if (part.rank != 2 or part.shape[0] != first.shape[0] or part.shape[1] != out.len) return error.Qwen4MoeTableShardShape;
-                const width = try std.math.mul(usize, out.len, part.dtype.size());
-                const start = try std.math.mul(usize, id % first.shape[0], width);
-                if (start > part.bytes.len or width > part.bytes.len - start) return error.Qwen4MoeTableShardShape;
-                const row = part.bytes[start..][0..width];
+            if (self.packedTable(name)) {
+                const at = try self.packedRow(name, id, out.len);
+                const part = at.part;
+                const row = at.row;
                 if (self.reader.stats.packed_ple == .bf16) {
                     if (part.dtype != .bf16) return error.Qwen4MoeTableShardShape;
                     for (out, 0..) |*v, i| v.* = std.mem.readInt(u16, row[i * 2 ..][0..2], .little);
@@ -211,6 +312,7 @@ pub fn Placed(comptime B: type) type {
             self.drop();
         }
         fn drop(self: *Self) void {
+            self.input.drop(self.backend);
             for (self.allocations.items) |buffer| self.backend.release(buffer);
             self.allocations.deinit(self.a);
             self.storage.deinit();

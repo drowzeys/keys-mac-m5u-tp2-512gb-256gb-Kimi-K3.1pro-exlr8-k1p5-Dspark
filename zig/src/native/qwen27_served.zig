@@ -48,6 +48,7 @@ pub const Options = struct {
     vision: ?api.VisionOpen = null, // --vision: open loads the image tower, and requests may hold images
     images: ?*images.Vision = null, // the loaded tower attach serves (and the host then owns)
     rope_yarn: ?f64 = null,
+    exlr8_variant: ?[]const u8 = null, // --variant: the EXLR8 manifest an EXLR8 folder serves
     glp: ?api.glp.Glp = null, // the control vector the model steers with (null: none)
     slide: bool = false, // --slide: Folded Memory Weights v3 live learning
     dir: []const u8 = "", // checkpoint directory for living-weights.safetensors
@@ -144,6 +145,9 @@ pub fn keepEnd(store: *pc.Store, gpa: Allocator, s: *lanes.Stream, stands: u32) 
     defer if (pin) |e| {
         e.borrowers -= 1;
     };
+    const previous_gen = store.request_gen;
+    if (s.reuse.generation != 0) store.request_gen = s.reuse.generation;
+    defer store.request_gen = previous_gen;
     _ = store.keepBorn(keyed, prompt, stands, s, s.chunks, spans);
 }
 
@@ -249,13 +253,28 @@ fn laterBytes(h: *const Host) u64 {
 
 pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, o: Options, a: Allocator, why: *[]const u8) !*Host {
     try @import("qwen27_prompt_floor.zig").environment(a, platform.environment.rawText("TF_PROMPT_ROWS"), why);
+    const exlr8 = try q.exlr8_weights.Reader.probe(gpa, io, dir);
+    if (o.exlr8_variant != null and !exlr8) {
+        why.* = "--variant picks a Kindling AI EXLR8 manifest, and this checkpoint has none: serve without it";
+        return error.QwenExlr8Variant;
+    }
+    if (exlr8) {
+        if (o.myelin.on) {
+            why.* = "EXLR8: --myelin has no qualified EXLR8 projection slots";
+            return error.QwenExlr8Myelin;
+        }
+        if (@import("qwen27_mtp_flags.zig").releaseDeviceRefusal(o.mtp_drafts, false, try q.decode_round.pagesOn(), true)) |r| {
+            why.* = r.why;
+            return r.err;
+        }
+    }
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
-    if (o.drafter) |d| _ = q.dflash.config.admit(gpa, io, dir, d) catch |err| {
+    if (o.drafter) |d| _ = q.dflash.admit.admit(gpa, io, dir, d) catch |err| {
         why.* = try @import("qwen27_mtp_flags.zig").drafterRefusal(a, dir, d, err);
         return err;
     };
-    const model = q.model.Model.loadDeferredOpts(gpa, io, dir, reserve.loaded_rows, .{ .rope_yarn = o.rope_yarn }) catch |err| {
+    const model = q.model.Model.loadDeferredOpts(gpa, io, dir, reserve.loaded_rows, .{ .rope_yarn = o.rope_yarn, .exlr8_variant = o.exlr8_variant }) catch |err| {
         if (err == error.UnsupportedRopeScaling or err == error.RopeYarnFactor or err == error.RopeYarnConflict) {
             why.* = try std.fmt.allocPrint(a, "--rope-yarn / rope_parameters ({s}): YaRN requires valid factor and original_max_position_embeddings matching max_position_embeddings", .{@errorName(err)});
         }
@@ -263,7 +282,7 @@ pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, o: Options, a: Allocato
     };
     errdefer model.deinit();
     if (o.glp) |g| try steer_served.apply(gpa, model, dir, g, a, why);
-    if (@import("qwen27_mtp_flags.zig").deviceRefusal(o.mtp_drafts, model.device.tensorUnits(), try q.decode_round.pagesOn())) |r| {
+    if (@import("qwen27_mtp_flags.zig").releaseDeviceRefusal(o.mtp_drafts, model.device.tensorUnits(), try q.decode_round.pagesOn(), model.weights.exlr8)) |r| {
         why.* = r.why;
         return r.err;
     }

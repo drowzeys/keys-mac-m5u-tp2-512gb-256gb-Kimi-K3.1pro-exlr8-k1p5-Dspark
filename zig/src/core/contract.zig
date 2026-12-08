@@ -1,11 +1,14 @@
 //! The kernel contract every GPU kernel's test registers with: its spec, the gates and the input families.
 pub const delta_slots_ref = @import("contract/delta_slots_ref.zig");
 pub const inkling2_attn_ref = @import("contract/inkling2_attn_ref.zig");
+pub const inkling2_attn_xpu = @import("contract/inkling2_attn_xpu.zig");
 pub const delta_slots_records = @import("contract/delta_slots_records.zig");
 pub const spec = @import("contract/contract.zig");
 pub const gates = @import("contract/gates.zig");
 /// A probe and its kernel published together: see contract/register.zig.
 pub const register = @import("contract/register.zig").register;
+/// Two allocated launch texts, both or neither: see contract/text_pair.zig.
+pub const textPair = @import("contract/text_pair.zig").textPair;
 pub const attention_pv = @import("contract/attention_pv.zig");
 pub const rows = @import("contract/rows.zig");
 pub const reference_threads = @import("contract/reference_threads.zig");
@@ -13,6 +16,10 @@ pub const affine = @import("contract/affine.zig");
 pub const steer = @import("contract/steer.zig");
 pub const dense = @import("contract/dense.zig");
 pub const norms_ref = @import("norms_ref.zig");
+/// NVFP4 round trip (Kolibri 1.1's K and V): the host rule the Metal round must equal bit for bit.
+pub const nvfp4_round = @import("nvfp4_round.zig");
+/// Index scores, top-k and lists (Kolibri 1.1's selection): the host rule the Metal kernels must equal bit for bit.
+pub const index_rows = @import("index_rows.zig");
 pub const bf16_round = @import("bf16_round");
 pub const attention_range = @import("attention_range.zig");
 pub const limits = @import("contract/limits.zig");
@@ -35,6 +42,8 @@ pub const xpu_limits = @import("contract/xpu_limits.zig");
 pub const xpu_records = @import("contract/xpu_records.zig");
 pub const qwen3_asr_xpu_records = @import("contract/qwen3_asr_xpu_records.zig");
 pub const xpu_ref = @import("contract/xpu_ref.zig");
+pub const xe2_dpas = @import("contract/xe2_dpas.zig");
+pub const xe2_dpas_cases = @import("contract/xe2_dpas_cases.zig");
 pub const zebin = @import("contract/zebin.zig");
 pub const zeinfo = @import("contract/zeinfo.zig");
 test {
@@ -47,6 +56,11 @@ test {
 }
 test {
     _ = xpu_ref;
+}
+test {
+    _ = xe2_dpas;
+    _ = xe2_dpas_cases;
+    _ = @import("contract/xe2_dpas_test.zig");
 }
 test {
     _ = zebin;
@@ -85,6 +99,7 @@ test {
     _ = hsaco;
     _ = hip_records;
     _ = inkling2_attn_ref;
+    _ = inkling2_attn_xpu;
     _ = @import("contract/hip_records_qwen3.zig");
     _ = @import("contract/hip_records_families.zig");
     _ = @import("contract/fakes.zig");
@@ -99,5 +114,6 @@ test {
 pub const q27_stack_sums = @import("contract/q27_stack_sums.zig");
 test {
     _ = @import("contract/register.zig");
+    _ = @import("contract/text_pair.zig");
     _ = q27_stack_sums;
 }

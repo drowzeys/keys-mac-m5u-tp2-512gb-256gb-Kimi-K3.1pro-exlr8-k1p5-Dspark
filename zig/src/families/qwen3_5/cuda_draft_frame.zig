@@ -68,7 +68,10 @@ pub fn attention(d: anytype, rows: usize, layer: usize) !void {
     const c = d.c;
     // causal: DSpine's block rows see the rows up to their own; DFlash2's see the whole block
     const partial = .{ d.q, d.kb, d.vb, d.segments, @as(c_int, @intCast(c.block)), @as(c_int, @intCast(c.heads)), @as(c_int, @intCast(c.kv_heads)), @as(c_int, @intCast(c.ringRows())), @as(c_int, @intCast(c.window)), @as(c_int, @intCast(layer)), @as(c_int, @intCast(c.chunks())), @as(c_int, @intFromBool(c.kind == .dspine)), d.pm, d.pl, d.po };
-    try launch(d, d.fns.attn_partial, sig.draft_partial, .{ rows, c.heads, c.chunks() }, .{ 128, 1, 1 }, partial);
+    const kv: ?cuda.Function = if (@hasField(@TypeOf(d.*), "attn_kv")) d.attn_kv else null;
+    if (kv != null and c.kind == .dflash2) {
+        try launch(d, kv.?, sig.draft_partial, .{ rows / 4, c.kv_heads, c.chunks() }, .{ 256, 1, 1 }, partial);
+    } else try launch(d, d.fns.attn_partial, sig.draft_partial, .{ rows, c.heads, c.chunks() }, .{ 128, 1, 1 }, partial);
     const merge = .{ d.pm, d.pl, d.po, @as(c_int, @intCast(c.heads)), @as(c_int, @intCast(c.chunks())), d.att };
     try launch(d, d.fns.attn_merge, sig.draft_merge, .{ rows, c.heads, 1 }, .{ 32, 1, 1 }, merge);
 }
@@ -241,7 +244,7 @@ pub fn mixedHeadEligible(h: layers.Proj, contexts: []const *draft.Ctx) bool {
     const supported = switch (h) {
         .a4 => |q| q.n == spans[1][1] and q.k % 64 == 0,
         .x3 => |q| q.n == spans[1][1] and q.k % 128 == 0,
-        .an, .ql, .tfq3, .tfq5, .bf => false,
+        .an, .ql, .x8, .tfq3, .tfq5, .bf => false,
     };
     if (!supported) return false;
     var wide = false;
@@ -507,7 +510,7 @@ fn head(d: anytype, x: u64, logits: u64, rows: usize) !?u64 {
             const tail_w = q.sliceRows(tfq5_tail_at, @intCast(spans[1][1] - tfq5_tail_at)) catch return full(d, x, logits, rows);
             break :blk .{ .{ .tfq5 = first_w }, .{ .tfq5 = tail_w }, tfq5_tail_at };
         },
-        .an, .bf => return full(d, x, logits, rows),
+        .x8, .an, .bf => return full(d, x, logits, rows),
     };
     const tail_n = spans[1][1] - tail_at;
     const a = logits; // rows x 98,304, then rows x the tail's columns, then the packed rows x 98,592

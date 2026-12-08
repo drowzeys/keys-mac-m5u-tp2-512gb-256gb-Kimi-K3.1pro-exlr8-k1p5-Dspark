@@ -5,8 +5,8 @@ const drama3_host = @import("drama3_host.zig");
 
 pub fn steps(b: *std.Build, draft_ids: *std.Build.Module, all: *std.Build.Step) void {
     const host = b.graph.host;
-    const cuda = cuda_build.runtime(b, host, .ReleaseSafe, &.{});
-    const mods = cuda_build.family(b, host, .ReleaseSafe, cuda, draft_ids);
+    const cuda = cuda_build.runtime(b, host, .debug, &.{});
+    const mods = cuda_build.family(b, host, .debug, cuda, draft_ids);
     const step = b.step("test-env-defaults-host", "Documented TF_* environment defaults without devices");
     const native_test = b.createModule(.{
         .root_source_file = b.path("zig/src/native/env_defaults_test.zig"),
@@ -38,5 +38,6 @@ pub fn steps(b: *std.Build, draft_ids: *std.Build.Module, all: *std.Build.Step) 
     step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm_test })).step);
     const moss = b.createModule(.{ .root_source_file = b.path("zig/src/families/moss_image/cuda.zig"), .target = host, .link_libc = true, .imports = &.{ .{ .name = "cuda", .module = cuda }, .{ .name = "core", .module = mods.core } } });
     step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = moss, .filters = &.{"env defaults:"} })).step);
+    step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cuda, .filters = &.{"env defaults:"} })).step);
     all.dependOn(step);
 }

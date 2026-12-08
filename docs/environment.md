@@ -10,6 +10,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
 | --- | --- |
 | `TF_TP_HOST_SYNC` | Exactly `0` or `1`; default `0`. Both Flash Next Metal TP ranks must set `1` to complete producer command buffers, acquire peer flags on the CPU and publish shared events before consumer buffers. GPU completion and peer waits poll for at most 100 us or 4,096 checks before using 50 us sleeps. GPU completion has a 30 s deadline; peer handoff 10 s; idle rank-1 request wait 300 s. A timeout refuses the reply. An incomplete GPU or transport submission retains the engine backing until process exit; restart that process. FSR, local fake transport and multiple local prompt segments are refused in this mode. Arithmetic, reductions and token selection are unchanged. |
 | `TF_INK2_GPU_TOKENS` | Exactly `0` or `1`; default `0` keeps Inkling 2 Mini Metal plain decode on host token draws. `1` opts into GPU token flights and queues a step ahead. Tap-backed drafters, grammar masks and logprobs retain the synchronous host path. |
+| `TF_INK2_PREFILL_1024` | Exactly `0` or `1`; default `0` keeps Inkling 2 Mini Metal prompt chunks and the prompt-cache grid at 256 rows, as before. `1` opts into 1024-row chunks and a 1024-row grid; tokens against the 256-row default are not yet confirmed on a device. |
 | `TF_CACHE_EVICT` | `main` (default) or `decayed_resume`. The opt-in gives recently resumed RAM snapshots bounded recency credit, within the same cache budget. It changes victim choice, not stored state or token arithmetic. Paged stores keep their own policy. Blank keeps `main`; other values are refused at server startup. |
 | `TENSORFOLD_VIDEO_TOKENS` | Nonnegative whole video-token budget; default 16384; stored as an unsigned 64-bit count |
 | `TENSORFOLD_MAX_PDF_PAGES` | Whole count 1 through 4294967295, capped by `--vision-max-images`; default min(16, image limit) |
@@ -23,9 +24,13 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
 | `TENSORFOLD_RESTORE_PREFETCH` | Whole unsigned 64-bit count, capped at 65536; zero disables reading ahead; default 2 |
 | `TENSORFOLD_RESTORE_PREFETCH_GIB` | Whole unsigned 64-bit GiB count, capped at 16777216; default 16 |
 | `TENSORFOLD_RESTORE_PREFETCH_MS` | Whole unsigned 64-bit milliseconds, capped at 1099511627776; default 30000 |
+| `TF_IMPRINT_MIN_TOKENS` | Whole u32 token floor (`Entry.at`, 0 through 4294967295; default 0, off). Kept states below this position stay RAM-only (no disk write, no `skipped` bump, not flushed on drain or spill). Unset or blank keeps 0; malformed text is refused at startup |
+| `TF_IMPRINT_MIN_NEW_TOKENS` | Whole u32 new-token delta (0 through 4294967295; default 0, off) required past a conversation's longest persisted, queued, or in-flight prefix before emitting another incremental imprint write. A cold conversation meeting `TF_IMPRINT_MIN_TOKENS` queues a seed write immediately (written behind under `--learn-conversations`, or at eviction or shutdown under `--spill-gib` alone); clean shutdown flushes maximal deferred tips. Unset or blank keeps 0; malformed text is refused at startup |
+| `TF_IMPRINT_MIN_TURNS` | Whole u32 distinct request-turn count (0 through 4294967295; default 0, off) required past a conversation's longest persisted, queued, or in-flight prefix before emitting another incremental imprint write; multiple marks in one request pass and its post-reply warm pass count as one turn. Unset or blank keeps 0; malformed text is refused at startup |
 | `TENSORFOLD_TOOL_ID_KEY_FILE` | The path of the file that holds the key for tool-call ids and cache salts ([API](api.md#messages-and-tools)). The file must be a regular file, not a link, that only its owner can read or write (`chmod 600`), with 32 to 4096 bytes in it, and the path must not contain control characters. When this is unset, each server process makes its own random key. If the file is wrong, the server does not start; the message names this setting but never shows the path or what the file holds |
 | `TF_RANK_SECRET_FILE` | The path of the file that holds the key the ranks of a multi-GPU group prove to each other ([SECURITY.md](../SECURITY.md#ranks-on-more-than-one-host)). The file must be a regular file (a symbolic link to one is followed) that only its owner can read or write (`chmod 600`), with 32 to 4096 bytes in it, and the path must not contain control characters. When this is unset or blank, ranks meet only on one host. `serve --rank-secret FILE` sets it |
 | `TF_CACHE_WHY` | Exactly `0` or `1`; default off. `1` adds `prompt_cache` to each reply's `tensorfold` block: why its prompt resumed no further ([API](api.md#prompt-cache-reasons)). Only for a single-user server: the reason reads other clients' kept prompts |
+| `TF_CANONICAL_ROPE` | Exactly `0` or `1`; default off. `1` gives the remaining Gemma 4 and Qwen vision RoPE tables canonical FP32 words; off, they keep their existing words |
 | `TF_STARTUP_RECEIPT` | Exactly `0` or `1`; default off. `1` writes the startup and first completion receipts |
 | `TF_EXPLAIN` | Exactly `0` or `1`; default off. `1` logs each selected Qwen3.5 CUDA/Metal or Inkling2 Metal kernel/path and why the available faster alternatives were rejected, once per operation group and shape class. It logs diagnostics only; selection, arithmetic and token choices are unchanged. Other values are refused at startup |
 | `TENSORFOLD_DEVICE_CHECK` | Exactly `0` or `1`; default 1. `0` skips serve's pre-load check against the saved [device profile](device.md) |
@@ -43,12 +48,18 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
 | `TENSORFOLD_KOLIBRI_COUNTERS` | Kolibri-1 and 1.1 on CUDA: exactly `0` or `1`; unset or blank is `0`. `1` counts each layer's launches and rows host side for the device checks (`kolibri-audit-counts`) and runs decode steps and rounds eager; tokens are the same either way |
 | `TENSORFOLD_KOLIBRI_GRAPHS` | Kolibri-1 on CUDA: exactly `0` or `1`; unset or blank is `1`. `1` replays one-row decode steps and multi-row decode rounds from CUDA graphs captured once a shape; `0` runs both eager. Tokens are the same either way |
 | `TF_CUDA_POOL_AFTER_WARMUP` | Dense Qwen 3.5/3.8 on CUDA: exactly `0` or `1`; default `0` (blank is refused). `1` sizes the still-empty KV page pool again after warm-up from the free memory then measured, under the same reserve and cap; it applies only to a one-rank paged serve with `--prompt-cache-gib 0` and without `--slide` or vision, and other modes keep their startup pool. A pool that cannot keep its pages and the reserve is refused by name; `/memory` reports the decision |
+| `TF_CUDA_TFQ5_SHAPE_SPLITK` | CUDA TFQ5 dense decode (1-8 rows): exactly `0` or `1`; default `0` (blank is refused). `0` keeps the split-K chosen from the shape and the row count. `1` chooses it from the shape alone, so each of 2-8 batched rows sums in the same order as a one-row run; batched tokens can then differ from the default |
 | `TF_DRM_CARD` | A device path without control characters to a DRM card, or empty for `/dev/dri/card0`; read only while the carveout is on and its source is `drm` |
+| `TF_QWEN4_EXPERT_BLOCKS` | Qwen4 TFP6 packs on Metal: exactly `0` or `1`; default `0`, also when blank. `0` keeps the batched expert kernels, the one-thread router and the same load budget as before. `1` runs passes of up to 32 rows before M5 with one threadgroup per column block for the routed and shared experts, and on every chip the router picks from one threadgroup. Not exact when on: before M5 the block kernels quantize each 128-column block of a row's activations to int8 (scale max/127, round to nearest) before the dot products, where the default batched kernels there multiply the int8 weights by fp32 activations. That is a different precision, so `1` can change output bits and tokens; it is not qualified to equal `0`, and `TF_QWEN4_EXPERT_BLOCKS_CHECK=1` only counts the words that differ, it never refuses. Unset, blank or `0` keeps the default kernels and their tokens. Before M5, `1` also reserves the block work buffers in the load budget |
+| `TF_QWEN4_EXPERT_BLOCKS_CHECK` | Qwen4 TFP6 packs on Metal: exactly `0` or `1`; default `0`. With `TF_QWEN4_EXPERT_BLOCKS=1`, `1` runs both expert paths on every pass and logs `QWEN4_EXPERT_BLOCKS_CHECK` lines with the 16-bit words that differ; a non-zero count means the two paths' bits differ on that pass, and the block path's result is still the one served. Diagnostic: every expert pass runs twice, and its 24 MiB comparison snapshot is reserved in the load budget |
 | `TF_QWEN4_PROFILE` | Whole u64 decode-token count; default `0` (off). Native Metal Qwen4 logs each layer part's GPU and host-encode time per decode token every N tokens; `1` means every 64. Diagnostic: it waits at each part, so tokens run slower, but the same kernels run in the same order |
+| `TF_QWEN4_PROFILE` | Whole u64 decode-token count; default `0` (off). Native Metal and CUDA Qwen4 log each layer part's GPU and host-encode time per decode token every N tokens; `1` means every 64. Diagnostic: it waits at each part (CUDA times each part with stream events), so tokens run slower, but the same kernels run in the same order |
+| `TF_PLE_READAHEAD` | Exactly `0` or `1`; default `1`. Native Qwen4 (Metal and CUDA) advises the OS of the pages of every PLE row a prefill window will read (`madvise(MADV_WILLNEED)`) before reading them, so page-ins of a table larger than the page cache overlap; the rows and tokens are the same either way. `0` reads the rows unadvised, for comparison. |
 | `TF_Q27_COPY_ROWS` | Whole u32 count; zero disables copied rows; default 48 |
 | `TF_Q27_DRAFT_SLOTS` | Whole u32 count, clamped to 1 through the lane stream limit; default 8. DFlash2 can draft for at most the smaller of this count and the admitted streams, and none without a drafter. Under `--mtp-drafts` the MTP head drafts every stream and this does nothing. |
 | `TF_Q27_DFLASH_ADAPTIVE_BLOCK` | Qwen3.8-27B on Metal: exactly `0` or `1`; default 0. `1` lets a lone stream's DFlash2 block narrow from 16 to 8 rows after 8 consecutive rounds landing at most 4 tree drafts, and return to 16 after a round landing 6 or more. Only the drafter's proposal changes. |
 | `TF_Q27_DFLASH_ABSORB_BATCH` | Qwen3.8-27B on Metal: exactly `0` or `1`; default `0`. `1` absorbs a shared round's new DFlash2 taps for up to 128 rows across streams in one pass, each stream's results in its own caches. |
+| `TF_Q27_GPU_SEEDED_DRAW` | Qwen3.8-27B on Metal: exactly `0` or `1`; default `0`. `1` also draws seeded next tokens (temperature above 0, top-k 1 to 64) on the GPU with a software binary64 sampler whose exp and log are polynomials, not the host's libm; its bit equality with the host draw rests on the device sampler test. Unset, blank or `0` keeps seeded draws on the host. Greedy draws run on the GPU either way |
 | `TF_Q27_KV_GROW` | Qwen3.8-27B on Metal: `0` (the default: every slot holds the whole context) or a row count that is a multiple of 16, at most 4294967280; blank and other text are refused. A slot starts at that many rows, grows to a need rounded up to the step or a quarter more, at most the context, and gives the rows back when its stream ends; drafter tap rings grow the same way. Read when the K/V is not paged; checked at every Metal start |
 | `TF_MTP_DRAFTS` | Whole u32 count, clamped to 1 through the drafter's window less one (`0` is clamped to `1` on SenseNova-Loop MTP); existing depth when unset (`3` on SenseNova-Loop MTP) |
 | `TF_CUDA_PREFILL_TRACE` | Exactly `0` or `1`; default off. One Qwen CUDA prompt stage ledger on stderr; event polling only, no additional waits. Physical RSS peak is process lifetime including instrumentation. |
@@ -58,6 +69,12 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
 | `TF_NO_TREES` | Exactly `0` or `1`; default off. `1` keeps the CUDA drafter's chains only, and retains precedence over `TF_DRAFT_NODES` |
 | `TF_DFLASH_QL_SPAN` | Exactly `0` or `1`; default off. `1` drafts a ModelOpt NVFP4 or FP8 head over the DFlash2 vocabulary spans; other head formats stay whole |
 | `TF_DFLASH_GRAPH` | Exactly `0` or `1`; default off. `1` replays DFlash2 holds and live absorbs from CUDA graphs, with the same kernels and arguments in the same order |
+| `TF_X_PROBE_CACHE` | Qwen CUDA startup: `0` (default/off), `1` (cache), `verify` (fresh probe and comparison). Cache identity binds the existing resolved kept-state key as well as code, checkpoint, device and process settings. |
+| `TF_X_PROBE_CACHE_DIR` | Optional directory override for this cache; unset uses the user cache directory. |
+| `TF_X_DRAFT_CACHE` | Qwen CUDA drafter startup: exactly `0` or `1`, default `0`. Reuses verified quantized affine-4 weight bytes for unchanged source and geometry; a miss or disagreement quantizes normally. |
+| `TF_X_DRAFT_CACHE_DIR` | Optional directory override for this cache; unset uses the user cache directory. |
+| `TF_X_DRAFT_ATTN_KV` | Qwen CUDA drafter: exactly `0` or `1`, default `0`; selects staged-key DFlash2 attention partials for four-to-one query/KV heads and blocks divisible by four. Device byte-equality and performance qualification are required before enabling. |
+| `TF_X_DRAFT_GATHER` | Qwen CUDA drafter: exactly `0` or `1`, default `0`; selects 16-byte tap gathers when the concatenated width is divisible by eight; other widths keep the scalar gather. Device byte-equality and performance qualification are required before enabling. |
 | `TF_QWEN_DRAFT_FULL_HEAD` | Exactly `0` or `1`; default on. Read once when a CUDA DFlash2 drafter starts. Every hold with a wide stream goes through one full head, one top-k and one word readback; `0` restores the split path, and all-narrow holds are unchanged |
 | `TF_QWEN_GRAPH_STATS` | Exactly `0` or `1`; default off. Read once when a CUDA DFlash2 drafter starts. `1` prints per-stream-count, width-mode and width-mask hold counters at shutdown: captures, replays, eager frames, key misses, evictions and width-not-graphable frames. It changes no launches or tokens |
 | `TF_MTP_TREES` | Exactly `0` or `1`; default off (1 turns the MTP drafter's trees on) |
@@ -78,7 +95,11 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
 | `TF_DSPINE_WINDOW` | Qwen3.8-27B on CUDA with a DSpine `--drafter`: whole row count 16 through 8192 that narrows the drafter's sliding window; it must be at least the block (16) and at most the checkpoint's own `sliding_window`, else the drafter is refused when it opens; unset or blank keeps the checkpoint's (8192 for tencent/Qwen3.8-27B-DSpine-b16) |
 | `TF_DRAFT_NODES` | Whole native-size nonnegative count, capped by the drafter's window; zero disables trees |
 | `TF_QMMF_HALF_BELOW` | Whole native-size nonnegative block count; zero disables half tiles; default 96, or two blocks per SM with `TF_QMMF_HALF_BN=1` |
+| `TF_QMMF_PROMPT16_SMALLM` | Exactly `0` or `1`, read when CUDA prompt kernels load; default off. `0` keeps the classic FP8 tile; `1` opts in to the 16-row tile, which no served model family is qualified on yet. The 16-row tile is selected only for per-tensor FP8 with K=5120, N=1024 and 17≤M≤128 on SM120 with 82 physical SMs (RTX 5090 Mobile); other geometries keep the classic tile |
 | `TF_QMMF_HALF_BN` | Exactly `0` or `1`, read when a CUDA lane loads; default off. `1` also gives FP4, FP8 and FP8G decode calls of 16 rows or fewer the 32-column half tile, below `TF_QMMF_HALF_BELOW` blocks (default two per SM, so 340 on 170 SMs and 96 on 48). Columns split, never K, so every output keeps its bits |
+| `TF_DENSE_DECODE_GRAPH` | Exactly `0` or `1`, read when the CUDA dense engine loads; default on. `1` replays each decode step as a captured CUDA graph with the same kernels and arguments; `0` launches the step's kernels one by one |
+| `TF_DENSE_PROMPT_BF16` | Exactly `0` or `1`; default on |
+| `TF_TFQ5_SHAPE_SPLIT` | Metal TFQ5 decode (1-8 rows): exactly `0` or `1`; default `0`. `0` keeps the split-K chosen from the shape and the row count. `1` chooses it from the shape alone, so each of 2-8 batched rows sums in the same order as a one-row run; batched tokens can then differ from the default |
 | `TF_HY4_MEM_FLOOR_GIB` | Whole GiB of MemAvailable below which `tf-hy4-cuda-generate`'s loader stops; default 10 |
 | `TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS` | Exactly `0` or `1`, checked when the CUDA backend starts; default off ([profiles](profiles.md)) |
 | `TF_PROMPT_INTERMEDIATE` | Exactly `0` or `1`, checked when the CUDA backend starts; default off. `1` keeps Flash Next's ladder of intermediate prompt-cache checkpoints under a long prompt's history |
@@ -89,20 +110,30 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
 | `TF_HEAD_GEOMETRY` | Whole native-size nonnegative geometry count in the head benchmark |
 | `TF_ROCE_GID_INDEX` | Whole index 0 through 2147483647; unset searches for a RoCE v2 IPv4 GID |
 | `TF_QWEN35_ATTN_ALL_ROWS` | Qwen3.8 on CUDA: exactly `0` or `1`; unset, empty or `0` keeps the current BF16 decode attention launches. `1` uses the existing rows kernel at every context length and skips the separate partial launch for decode windows wider than one row. The kernel contract compares output bytes against the original dual-launch path |
+| `TF_QWEN35_GPU_ACCEPT` | Qwen3.5 on CUDA: exactly `0` or `1`, read once at engine start; default off. Unset, empty or `0` keeps the drafted verify's acceptance on the host, as before, and loads no tree-round kernel. `1` loads the shared tree-round kernel and accepts each verify segment in one GPU launch. A host test holds the round's contract to the host acceptance; the two have not been compared on a GPU yet |
 | `TF_QWEN_PDL` | Qwen3.8 on CUDA: exactly `0` or `1`, read once. Unset, the ModelOpt qmmf lanes and the glue kernels launch as programmatic dependent launches on sm_12x GPUs (GB10, RTX 50 series) and plainly on every other GPU; `1` makes them dependent on any sm_90 or newer GPU, `0` makes them plain everywhere. A dependent launch lets a kernel begin (the qmmf lanes load their weights) while the one before it finishes, and it waits for that kernel's output before reading it, so tokens keep their bits |
 | `TF_QWEN_DECODE_W2` | Qwen3.8-27B on CUDA (sm_120 and newer) with `--kv-cache fp8`: exactly `0` or `1`, read once; unset is `0`. `1` sends a decode window of 6 to 10 rows of one stream over a whole (unpaged) cache of at least 139,264 tokens through `tf_q35_attn_rows8_w2_whole`, a warp a 16-row tile with the keys staged by `cp.async` and two blocks an SM, instead of `tf_q35_attn_rows8_whole`. Every partial bit equals the original kernel's, so tokens are unchanged; MT2's envelope, paged caches, other row counts and shorter caches keep their kernels. |
 | `TF_QWEN_PROMPT_SPLITK` | Qwen3.8-27B on CUDA with `--kv-cache fp8`: exactly `0` or `1`, read once; unset is `0`. `1` runs a prompt chunk of 1 to 64 rows through split passes that spread the cached keys over every SM (tile maxima, a running-maximum scan, the weights, then the fold a head) instead of one block of the tile kernel a head pair, which leaves most SMs idle when a turn adds a few rows to a long conversation. Every output bit equals the tile kernel's, so tokens are unchanged; chunks of more rows, bf16 caches and other head layouts keep the tile kernel. The passes borrow the decode partials and logits scratch, so no memory is added. |
 | `TF_QWEN_PROMPT_SPLITK_VERIFY` | With `TF_QWEN_PROMPT_SPLITK=1` or `TF_QWEN_PROMPT_COOP=1`: exactly `0` or `1`, read once; unset is `0`. `1` also runs the tile kernel on every chunk of those paths and stops the process when any output bit differs. A check for new GPUs and checkpoints, slower than either path alone. |
 | `TF_QWEN_PROMPT_COOP` | Qwen3.8-27B on CUDA with `--kv-cache fp8`: exactly `0` or `1`, read once; unset is `0`. `1` runs a prompt chunk of 49 to 1,536 rows through a kernel that shares each 16-row fold of the tile kernel over 2 to 4 warps, so that a chunk too small to fill the card with the tile kernel's blocks uses more SMs. A block shape is chosen per chunk from the predicted waves, on a 170-SM card (the SM count the shapes' block times were measured on; a card of another SM count keeps the tile kernel); a chunk the tile kernel already runs in one or two nearly full waves keeps it. Every output bit equals the tile kernel's, so tokens are unchanged; bf16 caches and other head layouts keep the tile kernel. No memory is added. |
 | `TF_QWEN_INT8_TILES` | Qwen3.8-27B on CUDA with `--prompt-precision int8`: exactly `0` or `1`, read once; unset is `0`. `1` lets a prompt projection take a 64 x 128, 32 x 128 or 16 x 64 tile of `tf_w4a8_prefill`'s body when that is predicted to run sooner, which is the case where the 128 x 128 grid leaves SMs idle (a chunk of a few rows or a short turn). The tile is chosen per projection from its shape, on a 170-SM card (the SM count the chooser's constants were measured on); a card of another SM count keeps the 128 x 128 tile. A tile changes only which outputs a block holds, so every output bit equals `tf_w4a8_prefill`'s and tokens are unchanged; larger chunks keep the 128 x 128 tile. |
+| `TF_QWEN_MERGE_WIDE` | Qwen 3.5/3.8 on CUDA: exactly `0` or `1`, read once; unset is `0`. `1` merges an attention layer's chunks with 256 threads a head and row, one for each of the head's 256 values, instead of one warp that walks 8 values a lane (`tf_q35_attn_merge_wide` in place of `tf_q35_attn_merge`). Each thread runs the warp kernel's loop over the chunks for its value, so every output has the same bits and tokens are unchanged. It covers every launch of that merge: decode windows over bf16 and fp8 caches, whole and paged, with the MT2, w2 and rows kernels, and prompt forwards that take the decode partials; the drafter's merge keeps its own kernel. |
+| `TF_QWEN_MLP_SEG` | Qwen 3.5/3.8 dense on CUDA off GB10: exactly `0` or `1`, read once; unset is `0`. `1` runs the MLP gate and up projections of a decode window of 1 to 16 rows as one segmented launch instead of two launches, as the key and value projections already run. Each projection keeps the bits of its own launch, so replies do not change. |
 | `TF_QWEN_LAZY_SAVE` | Qwen 3.5/3.8 on CUDA: exactly `0` or `1`, read once; unset is `0`. `1` leaves a kept prompt state's key/value rows in the whole (unpaged) cache that wrote them: a save copies only the recurrent state, and a restore into the same cache copies only that back. The rows reach the host, into one pinned buffer a conversation's states share as prefixes, before the cache rewrites them or the disk tier reads the state. A save leaves its rows only when a host buffer already has room for them (the cache's own, or a budgeted spare it then takes); otherwise it copies everything as with the switch unset, so no turn pins more than it does today. A conversation's buffer is freed with the last state that reads it. States are charged their full size against `--prompt-cache-gib`, as with the switch unset. Bytes are only moved, so tokens and output are unchanged; paged caches and device-memory saves keep today's path. |
 | `TF_QWEN_LAZY_SAVE_VERIFY` | With `TF_QWEN_LAZY_SAVE=1`: exactly `0` or `1`, read once; unset is `0`. `1` also copies every lazy save's rows to the host and, at every restore that copied no rows, compares the cache's rows with them piece by piece, logging each difference as `VERIFY:`. A check, slower than either path alone. |
+| `TF_QWEN_STARTS_MERGE` | Qwen 3.5/3.8 on CUDA with `TF_QWEN_REQUEST_STARTS=1`: exactly `0` or `1`, read once; unset is `0`. `1` runs neighbouring message-start chunks of a prompt pass as one forward of up to 4,096 rows (the `TF_QWEN35_CHUNK_SOLO` rows where a solo pass applies), so a conversation of short messages is read in full forwards instead of one small forward a message. The cuts, the kept states and the positions a later request resumes from stay where `TF_QWEN_REQUEST_STARTS` puts them; a chunk of 16 rows or fewer runs alone, a kept mark ends a merge, and an int8 projection that falls back does so chunk by chunk, so kept states keep their bytes and tokens are unchanged. Off on GB10, for prompts with images, for MTP suffix cuts, and for an int8 solo pass (`TF_QWEN35_CHUNK_SOLO` with `--prompt-precision int8`), whose fallback takes its whole forward. |
 | `TF_QWEN35_CHUNK_SOLO` | Qwen 3.5/3.6/3.8 on CUDA: 4096 or 8192 rows a foreground prompt pass while no other stream decodes (a background warm pass keeps 4096); unset, empty or 4096 is off, with main's scratch. Checked when the model loads, with the family's own message |
+| `TF_CUDA_HOST_WFE` | Exactly `0` or `1`, checked when the CUDA backend starts; default off. `1` on an aarch64 Linux host with FEAT_WFxT parks the RoCE proxy's idle polls and GLM's token readback waits (greedy pick, sampled draw, step broadcast) in WFET on the waited word's exclusive monitor, with a 1 ms counter deadline (after a long idle stretch the proxy naps as it does unset); any unexpected driver result hands the wait back to the existing synchronize. Tokens are unchanged |
+| `TF_GEMMA4_FUSE_ROWS` | Gemma 4 on Metal with tensor units and 4-bit groups of 64: `1` fuses MLP glue and projections for windows of 2–16 rows. Default `0` |
+| `TF_Q35_SKIP_XS` | Exactly `0` or `1`; default off. On a ModelOpt CUDA target, `1` suppresses norm and glue group-sum writes that its projections do not consume. Affine drafts and learning keep their required writes |
+| `TF_Q35_ACTIVE_TABLES` | Exactly `0` or `1`; default off. `1` uploads only active recorded-verify table spans from stable pinned storage; prompts and default uploads are unchanged |
+| `TF_Q35_CAPTURE` | Exactly `0` or `1`; default off. `1` captures uniform landing draws and immediate prefix keeps. Mixed draws, deferred keeps, rollback, one-row keeps and compaction stay eager |
 | `TF_GEMMA4_CHUNK_SOLO` | Gemma 4 on CUDA: a multiple of 512 from 512 through 4096; unset, empty or 512 is off. Checked when the model loads, with the family's own message |
 | `TF_GEMMA4_ARGMAX_GRAPH` | Gemma 4 on CUDA: exactly `0` or `1`; default off. `1` captures a greedy verify round's argmax (the same `tf_round_bf16_argmax` over the same logits) in the target forward's graph, skips the drawn-token download no greedy entry reads, and stages each forward's ids, positions and slots in pinned memory; target tokens keep their bits |
 | `TF_DRAMA_PREFILL_ROWS` | Drama 3 on CUDA: whole prompt rows a chunk, 1 through 1024; default 1. Checked when the checkpoint opens, with its own message |
 | `TF_DRAMA_REFERENCE_CACHE` | Drama 3 on CUDA: kept reference states, 0 (off) through 16; default 0. Checked when the checkpoint opens, with its own message |
 | `TF_GLM_HOST_CACHE` | Exactly `0` or `1`; default off (kept GLM states on the device) |
+| `TF_GLM_STARTUP_WARMUP` | GLM on Metal: exactly `0` or `1`; default off. Set to `1` to drain residency through one waited probe and, when the checkpoint's MTP head is the drafter, exercise the served draft/ahead/verify path before readiness; startup only, with no request output |
 | `TF_GLM_VISION_HOST` | Exactly `0` or `1`; default off (GLM vision weights on the device) |
 | `TF_GLM_VISION_FUSED` | Exactly `0` or `1`; default off (the GLM vision tower's attention as cuBLASLt products around a softmax kernel) |
 | `TF_GLM_PAIR_EXPERTS` | Exactly `0` or `1`; default off. On, GLM paired CUDA prompt chunks share 128-pair routed NVFP4 expert items, with separate per-chunk outputs and unchanged slot combines |
@@ -117,11 +148,13 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
 | `TF_GLM_DSCORES` | Exactly `0` or `1`; default on (a GLM decode window's DSA index scores run on glm_index_scores; 0 keeps tf_glm_scores) |
 | `TF_GLM_MOE_DIRECT` | Exactly `0` or `1`; default off. On, a GLM decode window's EXL3 experts read the top-k kernel's flat picks and leave their slot rows in place, summed with the shared expert's row by one kernel: no row copies and no slot write, the same bytes (#3570) |
 | `TF_GLM_DFLASH2_LOG` | Whole unsigned 64-bit count of DFlash2 rounds whose drafts are logged; default 0 |
+| `TF_GLM_DFLASH_MAX_CTX` | Whole prompt length past which a Metal stream drafts with the MTP head instead of DFlash2; `0` drafts with DFlash2 at every length; default 32768 |
 | `TF_GLM_DRAFT_CONFIDENCE` | Finite number 0 through 1 where a DFlash2 chain's chance product stops it; default 0.7 on CUDA, 0.5 on Metal |
 | `TF_GLM_DRAFT_NOISE` | GLM on CUDA, DFlash2: finite weight of at least 0 (no cap) for the target's own keyed draw in a sampled stream's draft pick; default `0`, off. Above 0, a stream that samples at a temperature above 0 picks each draft by the largest `score / T + weight * g`, `g` being the Gumbel draw of the sampler's own uniform at that token's sequence position, so drafts line up with the draws the target will make; greedy streams keep today's pick. Drafts only: replies are unchanged. Read once when the drafter loads, the same on every rank |
 | `TF_GLM_DRAFT_EDGE` | GLM on CUDA, DFlash2: finite number, the weight of the codebook term in the selector's score; default `1` (today's score). `0` and negative values are legal. Read once at the drafter's load, the same on every rank |
 | `TF_GLM_DRAFT_BETA` | GLM on CUDA, DFlash2: finite number above 0, the temperature of the drafts' chances; unset keeps the selector's 1.0. With the keyed pick on, the chance also carries the draw (`softmax((score / T + g) / beta)`). Chances only size windows and apply the chain cut; they never choose an accepted token. Read once at the drafter's load, the same on every rank |
 | `TF_GLM_DRAFT_CUTS` | GLM on CUDA, DFlash2: one to 16 comma-separated `streams:cut` pairs (spaces around a pair or its colon are fine), `streams` a whole count of at least 1 and `cut` a finite chain cut from 0 to 1, no count twice, such as `1:0.3,4:0.5`. A pass drafting for N streams uses the cut of the largest listed count at most N, else `TF_GLM_DRAFT_CONFIDENCE`; unset keeps `TF_GLM_DRAFT_CONFIDENCE` for every pass. The text's shape is checked when GLM's CUDA family opens, the pairs when the drafter loads. Blank is refused |
+| `TF_GLM_KV_SPLIT` | Exactly `0`, `off`, `1` or `on`; default off (each stream's GLM KV pages from one owner class; [profiles](profiles.md)) |
 | `TF_GLM_CONTEXT_CEILING` | GLM-5.3-Flash on CUDA: whole token count 1 through 2147483616, the window `--context` may ask for and `--context 0` serves, in place of config.json's 1048576; read at GLM's open. Past that length the model's quality is the operator's to check. Unset keeps config.json's window |
 | `TF_GLM_EXPERT_FORM` | `classic` or `factored`: the expert form GLM's CUDA decode windows use at every width (the same bits either way), also at a load that times nothing; unset or blank races the two at each timed width when a build first loads with drafts and scratch context and keeps each width's winner, else classic; read on rank 0, which chooses every rank's forms |
 | `TF_GLM_WIDE_EXPERT_TILE` | GLM on CUDA: exactly `0` or `1`; default off. `1` runs a factored decode window's NVFP4 routed down projection (f32 out) wider than the decode tile on the factored 64-pair tile instead of the original waves. Read once before the expert modules load |
@@ -129,18 +162,23 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
 | `TF_GLM_KV_HOST_GIB` | GLM on CUDA: a finite GiB amount of at least 0 for the DSA layers' pinned host pages; unset or blank uses one full window and 16 rows a page |
 | `TF_GLM_RANK` | GLM-5.3-Flash on CUDA: a whole rank index from 0 through 4294967295, set with `TF_GLM_WORLD`; unset with it gives one rank |
 | `TF_GLM_WORLD` | GLM-5.3-Flash on CUDA: a whole rank count from 1 through 4294967295, set with `TF_GLM_RANK`; unset with it gives one rank |
+| `TF_GRAMMAR_HEAD_SUBSET` | Nemotron Bolt BF16 head on Metal: `0` or `1`, default `0`. Project only allowed vocabulary rows when the grammar is within the threshold. |
+| `TF_GRAMMAR_HEAD_SUBSET_MAX` | Maximum legal tokens for the subset, default 512. Zero disables it. |
 | `TF_NEMOTRON_RANK` | Nemotron 3.5 Super on CUDA: a whole rank index from 0 through 4294967295, set with `TF_NEMOTRON_WORLD`; unset with it gives one rank |
 | `TF_NEMOTRON_WORLD` | Nemotron 3.5 Super on CUDA: a whole rank count from 1 through 4294967295, set with `TF_NEMOTRON_RANK`; unset with it gives one rank |
 | `TF_NEMOTRON_WIDE_ROUNDS` | Exactly `0` or `1`, checked when the CUDA backend starts; default off. `1` lets Nemotron's shared rounds hold 16 streams and 32 rows on GB10 (one rank, non-latent, not Bolt, no `--precision checkpoint`, no bf16 experts, no Sliding Weights or saved lessons; refused with a log line naming why), each row's bits as in two 16-row rounds; a lone stream's window is unchanged |
+| `TF_LORA_ZERO_SKIP` | Nemotron's learned-change output (Sliding Weights lessons on CUDA and Metal, pockets on Metal; served and trained): exactly `0` or `1`, checked at server startup and read once as the model's kernels load; default off, and any other value (blank included) refuses the load. Off runs the dense output kernel, which adds every rank's `xa * b` as before. `1` runs a kernel that skips ranks whose `xa` is zero, adding the remaining terms in the same order: a NaN or infinite learned weight at such a rank no longer makes that output NaN, so tokens can change. With every learned weight finite the bytes match the dense kernel's but for one sign corner: where the compiler fuses the multiply-add, a running sum that rounds to -0.0 stays -0.0 across a skipped rank where the dense sum becomes +0.0, so an output that was -0.0 can come out with the opposite sign bit to the dense kernel's |
 | `TF_MINIMAX_RANK` | MiniMax-M3.1-Flash on CUDA: a whole rank index, 0 or 1 at two ranks, set with `TF_MINIMAX_WORLD`; unset with it gives one rank |
 | `TF_MINIMAX_WORLD` | MiniMax-M3.1-Flash on CUDA: a whole rank count, 2 at CUDA, set with `TF_MINIMAX_RANK`; unset with it gives one rank |
 | `TF_MINIMAX_GRAPHS` | MiniMax-M3.1-Flash on CUDA: exactly `0` or `1`, the same on every rank; default off. `1` records each one-stream decode verify window's launches as a CUDA graph and updates the held graph with that round's arguments before launching it (one graph per row count, sparse or dense attention, and taps); the same kernels with the same arguments in the same order, so tokens keep their bits. A refused capture or refresh on any rank sends every rank back to eager launches |
 | `TF_GLM_KEEP_SEQS` | Exactly `0` or `1`; default off (a released stream's sequence stays allocated for the next request on its slot, as slot 0's always does, so a request starts with no allocation, fill or free) |
+| `TF_MINIMAX_Q8_GROUPED` | MiniMax-M3.1-Flash on Metal: exactly `0` or `1`, read when the model loads; default `0`. `1` groups 8-bit decode experts by expert; `0` keeps indexed decode, and other widths keep their existing paths |
 | `TF_PROMPT_ROWS` | Native serving: a multiple of 16 from 128 through 2048; unset keeps the chip/family default |
 | `TF_Q27_METAL4` | Qwen3.8-27B on Metal: exactly `0` or `1`; default `1` on a tensor-unit GPU and `0` elsewhere. `1` opens a separate Metal 4 queue for eligible decode and verify passes of at most 64 rows while the primary queue is Metal 3. If `TF_METAL4` selects a Metal 4 primary, every pass uses that queue and no separate verify queue opens; `0` disables only that separate queue |
-| `TF_ANE_COLUMNS` | Whole u32 count; zero disables the experimental share; default zero |
+| `TF_ANE_COLUMNS` | Whole u32 count; zero disables the experimental share; default zero. Not exact when on: a non-zero count runs that many prompt columns on the Neural Engine in fp16 (Qwen3.8-27B; on Flash Next, whole 64-column groups of the prompt shared expert's gate and up columns, with stock weights and no tensor-parallel peer). Those output bytes are not qualified to equal the GPU path's (`exact_output_qualified = false`), so replies and tokens can change. Unset or `0` keeps the GPU path and its tokens |
 | `TF_LFM3_METAL_WARM_TURNS` | Exactly `0` or `1`; default off. Uses one-row LFM3 Metal prefill even with caching disabled. A prompt cache enables background warm turns. |
 | `TF_METAL4` | Metal: exactly `0` or `1`; `1` sends a family's GPU work through Metal 4 (macOS 26 and later) where the family supports it: the same kernels in the same order, with Metal 4's command queue, allocators, argument tables and barriers, and bit-identical outputs; `0` keeps Metal 3. DeepSeek-V4.1 defaults to `1` where the Mac has Metal 4 (its device test rigs to `0`); the single-device Qwen3.8-27B server defaults to `0` and keeps Metal 3 when the Neural Engine prompt share is requested on a tensor-unit GPU. Macs without Metal 4 stay on Metal 3 |
+| `TF_LFM3_PARALLEL_REPAIR` | LFM3 on Metal: exactly `0` or `1`; `1` replaces serial range-repair replay with parallel key-part and chunk kernels using the same arithmetic and merge order, plus 16 MiB of scratch per 64-row slice; unset, blank or `0` keeps the original inline repair |
 | `TF_DSV41_ROUND_PROF` | DeepSeek-V4.1 on Metal: exactly `0` or `1`, default 0. At 1 the row-count profiler logs every 1,024 rounds. The launch-shape profiler logs host phases, available GPU spans and drafter passes every 4,096 rounds and at close. Each launch-shape summary covers rounds since the previous summary. Malformed values fail at Metal startup. |
 | `TF_METAL4_TIMELINE` | Metal 4: a whole round count, default 0; `n` puts a GPU timestamp at every stage (between barriers) of `n` rounds of each kind a family names, after 8 warm ones, and logs their time by kernel and the longest stages. DeepSeek-V4.1 names its decode rounds by rows. Stamps cost GPU time, so stamped rounds read a little long |
 | `TF_FLASHNEXT_SCALE_INDEX` | Flash Next on Metal: exactly `0` or `1`; default 1, where the 4-bit expert kernels (decode, grouped and prompt gathers) read each group's scale and bias through a 16-bit index into its tensor's table of pairs, the same values from fewer weight bytes, and the routed experts' stored scales and biases are not kept in memory; `0` keeps and reads the stored arrays; ignored with `--ssd-experts` |
@@ -161,10 +199,12 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
 | `TF_MTP_BITS` | SenseNova-Loop MTP on Metal: exactly `4` or `16`; quantizes loaded `mtp.safetensors` projections (and a draft-only copy of `lm_head` when the target head is BF16) to AWQ 4-bit `g128` at boot (`4`) or keeps BF16 (`16`) for drafting while target verification always runs in checkpoint weights; unset or blank defaults to `4` |
 | `TF_QWEN35_METAL_KV_PAGES` | Qwen 3.5 on Metal: exactly `0` or `1`; `1` puts the streams' keys and values in core-pool pages; unset or blank is `0` |
 | `TF_QWEN35_CHUNK` | Qwen 3.5 on Metal: whole prompt rows a prefill pass, 1 through the served context window; default 128. Checked before the checkpoint loads, naming the setting |
+| `TF_UOCR_GROUPED_PROMPT` | Unlimited-OCR-2 on Metal: exactly `0` or `1`; `1` makes one prompt dispatch per gate, up and down projection a layer over all nonempty experts, retaining each original expert tile and output byte; unset, empty or `0` keeps the per-expert calls |
 | `GLM_EHPROJ_NAX` | GLM-5.3-Flash on Metal: exactly `0` or `1`; `0` serves the MTP head's prompt eh_proj on the scalar kernel; default 1, the tile kernel where it builds |
 | `GLM_ROUND_PROF` | GLM-5.3-Flash on Metal: exactly `0` or `1`; `1` has the server log a summary of its verify windows when streams end (window GPU time, idle gap, drafts span and host phases by rows, streams and drafted or plain; partial accepts); default off |
 | `GLM_POOL_TOKENS` | GLM-5.3-Flash on Metal, one Mac: a whole number of tokens from 1024 through 4294967231 for the shared latent pool; `--context` stays the most one stream may use, so `--parallel 3 --context 1048576 GLM_POOL_TOKENS=2000000` shares a 2M-token pool and a stream is cut to the pool when it is smaller; refused with the pair or `GLM_POOL=0`, and when the pool does not fit the load limit; unset or blank: the pool is the window, as before |
 | `GLM_DRAFT_HEAD_Q4` | GLM-5.3-Flash on Metal: exactly `0` or `1`; `1` quantizes an 8-bit/64 `lm_head` into an in-memory 4-bit/64 MTP draft head at load when `--drafter` is not set and memory fits; unset or blank is `0` |
+| `TF_GLM_KEYED_DRAFTS` | GLM-5.3-Flash on Metal: exactly `0` or `1`; default 1: a sampled stream's MTP drafts are drawn with the stream's own keyed rule (seed, top-k, top-p, min-p, at half its temperature) at the position each draft would fill, so a draft is often the token the target's draw there picks. `0` drafts the MTP head's argmax. Replies are the same either way |
 | `TF_DSV41_SMALL` | DeepSeek-V4.1 on Metal: exactly `0` or `1`; `1` reads the checkpoint's config at its own small shapes (the served smoke test's tiny model); default 0 |
 | `TF_DSV41_ASSETS` | DeepSeek-V4.1 on Metal: a directory path without control characters that holds the Engram token map; unset or blank reads it beside the checkpoint |
 | `TF_DSV41_ENGRAM_DIR` | DeepSeek-V4.1 on Metal: a directory path without control characters that holds the packed Engram tables; unset or blank takes the checkpoint's `engram_table_dir` |
@@ -172,12 +212,17 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
 | `TF_DSV41_POOL_TOKENS` | DeepSeek-V4.1 on Metal: a whole number of positions from 256 through `--parallel` x `--context` that every slot shares, so `--parallel 4 --context 1048576 TF_DSV41_POOL_TOKENS=1048576` holds one 1M request or four 256K reservations (each reservation includes reply and draft reserves; four literal 256K prompts need a larger pool once reply and draft reserves are added); `--context` stays the most one request uses and is cut to the pool when larger; a request takes its prompt, its reply limit and one window of drafts at once (the reply limit the server enforces: `max_tokens`, or `--max-tokens` when a client omits it, plus `--thinking-reserve` when thinking, cut to the window) and waits while too few positions are free; refused by name when it is out of range or does not fit the GPU working set; unset or blank: each slot holds `--context` positions, as before. On CUDA it sizes the paged pool |
 | `TF_DSV41_ENGRAM_CACHE` | DeepSeek-V4.1 on Metal: whole u32 count of Engram records a layer kept cached; default 4194304 (about 1.2 GiB a layer) |
 | `TF_DSV41_MARKOV_GPU` | DeepSeek-V4.1 on Metal: `1` draws DSpark drafts (greedy, and keyed ones whose sampling races the whole row) on the GPU right behind the drafter's head from the Markov-biased logits over the whole vocabulary, the release's rule; `0` draws them on the host from each row's 64 best logits; drafts only, replies are unchanged; default 1 |
-| `TF_DSV41_DSPARK_BLOCK` | DeepSeek-V4.1 on Metal: drafts a DSpark pass makes, 1 to 15, after a window that verified the checkpoint's whole block of 5 (a pass after any other window makes 5); a block under 5 applies to every pass, and the depth may verify up to all of them; drafts only, replies are unchanged; `0` keeps the checkpoint's block; default 7 |
+| `TF_DSV41_MARKOV_TOPK` | DeepSeek-V4.1 on Metal: whole number `0` to `256`; `1..256` extracts exact top-K candidates on the GPU and runs all DSpark Markov steps in one resident threadgroup for filtered `top_k`/`top_p`/`min_p` asks (and supplies GPU candidates for trees), while greedy and raced asks stay on the shared-`w2` full-vocab GPU chain; `0` disables top-K GPU Markov; drafts only, replies are unchanged; default `64` |
+| `TF_DSV41_SPEC_NUCLEUS` | DeepSeek-V4.1: `0`, `1`, `on`, `off`, `true` or `false` in any case (blank is 0); `1` lets rounds whose rows ask top-p without top-k speculate too, `0` keeps them plain. Unset follows Early availability on Metal (on when the GPU filtered early picks are there, else off); an explicit value wins. Other text stops the start; drafts only, replies are unchanged |
+| `TF_DSV41_DSPARK_BLOCK` | DeepSeek-V4.1 on Metal: drafts a whole-width DSpark pass makes, 1 to 15; `0` keeps the checkpoint's block of 5; default 7. Above the checkpoint's block each slot adapts between it (narrow) and this block (wide): a new request starts narrow; after a verified window with more rows than the narrow block the slot uses wide unless its last full-width pass had a drafts' confidence product below 0.10; at exactly the narrow block's row count it uses wide only when that product is at least 0.50; fewer rows keep it narrow (a window's rows include the pending token). A block under 5 applies to every pass. The depth may verify up to all of them; drafts only, replies are unchanged |
 | `TF_INKLING2_PREFILL_CHUNKS` | Inkling 2 Metal: `0` or `1`, default `0`. Skip undrawn intermediate prompt logits and queue chunks with private host metadata; wait before feature/cache callbacks and final host reads. GPU equality and timing unmeasured. |
 | `TF_INK2_PROF` | Inkling 2 Mini on Metal: exactly `0` or `1`; unset, blank or `0` is off. `1` logs one cumulative line every 64 completed decode steps: wall and GPU milliseconds per step, GPU milliseconds for embedding, each visit's convolution, attention, MoE/MLP and router work, final norm, head and sampling, plus command-buffer commits, completion waits and host reads per step. Enabled profiling splits command buffers and waits at stage boundaries; disabled serving keeps its original dispatch sequence |
 | `TF_INKLING2_DRAFT_HEAD_Q4` | Inkling 2 Mini on Metal: exactly `0` or `1`; default `0` (off). `1` quantizes the drafter's copy of the unembedding head to 4-bit affine groups of 64 at load when memory allows (~247 MiB), leaving target verification on unmodified BF16 weights so replies stay identical; unset or blank keeps BF16 |
 | `TF_INKLING2_BATCH_RESET` | Inkling 2 Mini on Metal: exactly `0` or `1`, default `0` (off). `1` batches each reset visit's bank-0 row copies and all cached attention-reset `(role,row)` launches; BF16 values, FP32 reduction order, outputs and 256-row prompt chunks stay unchanged; unset or blank keeps the existing scalar launches |
+| `TF_INKLING2_COMMIT_VISITS` | Inkling 2 Mini on Metal: `0`, `4`, `8`, `16` or `48`; default `8`, committing each forward after every eight loop visits on the same queue, with the last piece also carrying the forward tail. `0` keeps one command buffer and one commit for the whole forward. `4`, `16` and `48` are measurement cadences. Command order and output bytes are unchanged; malformed or other values stop model load. This switch is temporary until device A/B evidence lands |
+| `TF_INKLING2_FEWER_LAUNCHES` | Inkling 2 Mini on Metal: exactly `0` or `1`, default `0` (opt-in until device byte equality with main is shown). `1` keeps main's fused dense6 projections and additionally fuses six matrix-route projections through 32 rows (M3: 16-32; M5: 8-32) and the three decode role gates. `0` keeps main's projection routing and separate decode role gates. Unset or blank keeps the default; row arithmetic is preserved |
 | `TF_DSV41_PREFILL_PIECES` | DeepSeek-V4.1: exactly `0` or `1`, default 0. On CUDA, `1` lets the round planner run prompt pieces and decode rows in one pass; on Metal, `1` runs a prompt a chunk at a time between the other streams' rounds (as `--decode-share` above 0, `TENSORFOLD_PREFILL_ORDER=srpt` or a `TENSORFOLD_PREFILL_POLICY`, `_SHARE` or `_BUDGET` also do), replies taking `--decode-share`, else `TENSORFOLD_PREFILL_SHARE`, else 0.25 of wall time beside it; malformed text stops the start naming it |
+| `TF_DSV41_LANE_ALLOC` | DeepSeek-V4.1 CUDA serving: exactly `0` or `1`; default 0. `1` replaces the fixed DSpark row trim with the lane core's measured-width, shared-row and learned-copy allocation, prices and trims copy windows, and skips DSpark proposals for root copies. Rank 0 sends the selected windows to every rank; target verification and emitted token IDs are unchanged |
 | `TF_DSV41_CALIB` | DeepSeek-V4.1 draft pricing, any case: `cached`, `default`, `real`, `measure` or `zig`; unset or blank is `cached` on CUDA, and on Metal reads `TF_DSV41_CALIB_FILE` when set or `default` otherwise. `default` prices rounds from the built-in table with nothing timed; `measure` times a table at start, reports it and prices the rounds from it; `zig` reads this engine's stored table for the same shape, and times and stores one when there is none; `cached` and `real` read a stored table. On Metal a stored table also matches the device and checkpoint that stored it. Checked at startup on Metal; on CUDA a malformed value is refused when the engine opens. [Metal measurements](dsv41-metal-draft-pricing.md) |
 | `TF_DSV41_CALIB_DIR` | DeepSeek-V4.1 draft pricing: a directory path without control characters where stored tables are read and written; unset or blank is `~/.cache/tensorfold/dsv41-calib`. Checked at startup on Metal; unchecked on CUDA |
 | `TF_DSV41_CALIB_FILE` | DeepSeek-V4.1 draft pricing: a path without control characters to one cost table file (JSON: `verify`, `draft`, optional `slot`) read directly instead of searching the directory, including on Metal when `TF_DSV41_CALIB` is unset or blank; unset or blank searches (or keeps `default` on Metal when `TF_DSV41_CALIB` is unset or blank). Checked at startup on Metal; unchecked on CUDA |
@@ -189,6 +234,8 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
 | `TF_DSV41_CALIB_CYCLE` | DeepSeek-V4.1 draft pricing: whole row count 0 through 8 timed in interleaved cycles; unset is 4 on CUDA; ignored by Metal's default method |
 | `TF_DSV41_CALIB_DEEP_REPS` | DeepSeek-V4.1 draft pricing: whole number 1 through 50 of timed runs for rows past 8; unset is 5 on CUDA; ignored by Metal's default method |
 | `TF_DSV41_CALIB_BUDGET_MS` | DeepSeek-V4.1 draft pricing on Metal: whole milliseconds 0 through 600000 after which later passes of the start-up measurement are dropped, each entry keeping its first timed run (0: no limit); unset is 1000. Read and checked on CUDA but not used there |
+| `TF_DSV41_LAYER_HASH` | DeepSeek-V4.1 on CUDA: optional path prefix without control characters; each rank exclusively creates `PREFIX.rankN.jsonl` and traced programs run eagerly; unset or blank is off |
+| `XPU_HOST_CACHE` | Flash Next on XPU: exactly `0` or `1`; default 0. `1` keeps prompt-cache snapshots in host RAM instead of GPU memory, up to `--prompt-cache-gib` in all (default 2), copied through a 32 MiB pinned buffer on each GPU; no GPU memory is held back for the cache, so more streams can fit. A restore copies the saved bytes back unchanged |
 | `XPU_A8_BITS` | Exactly `4` or `8`, for the XPU quantization study; unset keeps the study's existing setting |
 | `LFM3_FUSE` | Whole u32 fusion mask; default 7 |
 | `TF_SLIDE_POCKET_KEY` | Exactly `auto`, `reply`, `subject` or `both`; default `auto` |
@@ -223,7 +270,7 @@ An explicit `--device` or `--segments` wins over its environment value, even if 
 The carveout size is checked only when the carveout is enabled, and still rounds to framebuffer rows.
 `TF_NO_TREES` retains precedence over `TF_DRAFT_NODES`.
 Backend-specific settings are checked when that backend starts; slide settings require learning to be enabled.
-The `TF_GLM_*` rows are checked when GLM's CUDA family opens, on every rank, so they never stop another family; on Metal `TF_GLM_DRAFT_CONFIDENCE` is read and validated when GLM loads `--drafter`.
+The `TF_GLM_*` rows are checked when GLM's CUDA family opens, on every rank, so they never stop another family; on Metal `TF_GLM_STARTUP_WARMUP` is read and validated when GLM opens, and `TF_GLM_DRAFT_CONFIDENCE` and `TF_GLM_DFLASH_MAX_CTX` are read and validated when GLM loads `--drafter`.
 Common server settings are checked before checkpoint resolution, including when no request would use them yet.
 Direct family readers also refuse malformed values when called without the server.
 
@@ -264,6 +311,9 @@ stops the start with the variable, the supplied text and the accepted forms.
 | `TF_FLASHNEXT_HC_FUSE` | Exactly `0` or `1`; default on |
 | `TF_FLASHNEXT_READOUT_FUSED` | Exactly `0` or `1`; default on. `0` restores the five-launch read-out; Metal, HIP and an MLX affine read-out refuse an explicit `1` |
 | `TF_FLASHNEXT_KEEP_LATE` | Exactly `0` or `1`; unset or blank leaves the choice to the loader |
+| `TF_FLASHNEXT_PENALTIES` | Exactly `0` or `1`; default on. The CUDA lanes serve `presence_penalty` and `frequency_penalty` (OpenAI semantics over the reply's tokens, prompt tokens not counted); `0` advertises `penalties: false` and refuses a nonzero penalty, as before. Ranked (TP=2) serving never offers them |
+| `TF_FLASHNEXT_LOOP_GRAPHS` | Exactly `0` or `1`; default on. With `--loop-adapter` at two passes or more, verify windows, shared windows and rollback replays run as CUDA graphs whose keys add the adapter's scratch and each extra pass's saved rows; `0` runs them eagerly with the same tokens |
+| `TF_FLASHNEXT_LOOP_LATE` | Exactly `0` or `1`; default on. With `--loop-adapter` at two passes or more, each extra pass's DeltaNet slot keeps its own pending-row log under `TF_FLASHNEXT_KEEP_LATE`; `0` replays a partial keep instead. Pending rows run on one GPU only |
 | `TF_FLASHNEXT_DECODE_GRAPH` | Exactly `0` or `1`; default off |
 | `TF_FLASHNEXT_GRAPH_TAIL` | Exactly `0` or `1`; default off. `1` queues a lone drafted window's rollback copies (the n-gram tail before the pass, its rows after) and, for an unmasked greedy draw or one whose sampling is unusable, the row best over its scores, inside that window's CUDA graph when one exists, using the same arguments in the same order; an ineligible window runs them eagerly in that order, so tokens keep their bits |
 | `TF_FLASHNEXT_SPLIT_DENSE` | Exactly `0` or `1`; default on: two ranks split the BF16 dense projections |
@@ -271,9 +321,12 @@ stops the start with the variable, the supplied text and the accepted forms.
 | `TF_FLASHNEXT_FUSED_SPLIT` | Exactly `0` or `1`; default off. `1` runs CUDA split-K lane calls of 2,048 columns or more on the fused form, with the same bits; Metal and HIP refuse `1` |
 | `TF_FLASHNEXT_ATTN_LANES` | Exactly `0` or `1`; default off |
 | `TF_FLASHNEXT_WARM_AHEAD` | Exactly `0` or `1`; default off |
+| `TF_FLASHNEXT_WARM_ASYNC` | Exactly `0` or `1`; default off. `1` runs `TF_FLASHNEXT_WARM_AHEAD` file hints on a scoped helper thread joined before each prompt chunk returns |
 | `TF_FLASHNEXT_TABLE_WARM` | Exactly `0` or `1`; default off |
 | `TF_FLASHNEXT_GATHER_EARLY` | Exactly `0` or `1`; default off. `1` gathers a shared pass's n-gram rows for every stream in one pool call, so the pass shares one distinct-row read and one set of parked readers; the rows, their order and every reply are the per-stream call's |
 | `TF_FLASHNEXT_PROFILE` | Exactly `0` or `1`; default off |
+| `TF_FLASHNEXT_ROUND_PROFILE` | Exactly `0` or `1`; default off. `1` records the time of a pass's parts (input, attention, read-out, MoE, head) on the stream's clock and prints one line a pass and a totals line at release; the graph paths stand down so the marks land on real launches. With it off no event is created and the pass is byte-identical |
+| `TF_FLASHNEXT_LANE_PRICES` | Exactly `0` or `1`; default off. `1` times Flash Next's verify windows, shared passes and one chained draft step at load (with an MTP head, one rank) and lets those prices choose draft depths and shared budgets; off, scheduling is the node-chance rule and nothing is timed |
 | `TF_FLASHNEXT_VERIFY_HOST_LOGITS` | Exactly `0` or `1`; default off |
 | `TF_FLASHNEXT_PREFILL_MTP_LEAN` | Exactly `0` or `1`; default off. For eligible lane-free prompt-only MTP rounds, `1` keeps only the KV/indexer caches, skips unread proposal work and graph capture, and bounds each prompt piece by 3,072 rows and one quarter of the admitted scratch capacity; capacity permitting, pieces remain wider than the default 256 rows |
 | `TF_FLASHNEXT_DRAFTS` | Whole draft count; default 6, then clamped to 1 through 15 |
@@ -399,6 +452,142 @@ Restored-token/KV/recurrent flags report a successful restore path, not a byte h
 Linux RSS and VmHWM are physical process observations, including trace overhead; VmHWM is a lifetime high-water mark.
 CUDA and pinned peaks are owned-buffer counters since their existing last reset, not a sum with RSS or driver-private memory.
 The trace does not reset these counters. Null physical fields and incomplete/event-unavailable rows cannot qualify a run.
+
+### DeepSeek V4.1 runtime settings
+
+These settings are checked when the DeepSeek family opens, before assets or GPU resources.
+The parser treats unset or blank text as absent, except the stall timeout, draft-graph maximum/group, graph cache maximum/growth controls and session residency/staging controls, whose current readers refuse blank; graph bucket/rows use the reader-specific rules below.
+Readers retain their own defaults and presence checks: blank `TF_DSV41_LOOKUP` disables lookup, and presence readers see the original text.
+`TF_DSV41_BOOT_MEASURED` retains its legacy fallback to automatic selection for unrecognized text.
+Paths keep each reader's original trimming; control characters are refused without printing the path.
+Tool controls for decode-TP gates, KV checks and the session-slots CLI stay local to those tools.
+
+| Setting | Accepted values |
+| --- | --- |
+| `TF_DSV41_AOT_TRACE` | a path without control characters |
+| `TF_DSV41_GRAMMAR_TOKENIZER` | a path without control characters |
+| `TF_DSV41_ACCEPT_LOG` | a path without control characters |
+| `TF_DSV41_PHASES_OUT` | a path without control characters |
+| `TF_DSV41_PREPARED` | a path without control characters |
+| `TF_DSV41_PROFILE` | a path without control characters |
+| `TF_DSV41_TRACE_TOKENS` | a path without control characters |
+| `TF_DSV41_CALIB_DIR` | a path without control characters; checked at startup on Metal; unchecked on CUDA |
+| `TF_DSV41_CALIB_FILE` | a path without control characters; checked at startup on Metal; unchecked on CUDA |
+| `TF_DSV41_SESSION_DISK` | a path without control characters |
+| `TF_DSV41_PF_DENSE_TABLE` | a path without control characters |
+| `TF_TP_KERNEL_IMAGE` | a transport kernel image path without control characters |
+| `TF_DSV41_BRANCHES` | 0 or off or serial or e4 or 1 or on or streams (case-insensitive) |
+| `TF_DSV41_BRANCHES_ROWS` | a whole count 1..4096 (default 64) |
+| `TF_DSV41_BRANCHES_PRIO` | main or side or equal |
+| `TF_DSV41_DRAFT_GRAPHS` | 0 (host), 1 (device candidates and CUDA graphs), or device (eager device candidates); unset or blank: host |
+| `TF_DSV41_DRAFT_GRAPHS_MAX` | a whole maximum draft graph count from 0 to 4294967295 (unset: 32; blank refused) |
+| `TF_DSV41_GRAPH_FLOOR` | shed or hold (unset or blank: shed) |
+| `TF_DSV41_DRAFT_CHAIN` | 0 or 1 (1 runs the draft chain on the device; unset or blank: host chain) |
+| `TF_DSV41_DRAFT_OVERLAP` | 0 or 1 (1 overlaps device-started ingests with the window tail; unset or blank: serial) |
+| `TF_DSV41_DRAFT_CAPTURE` | 0 or 1 (1 captures each new draft pass key; unset or blank: no captures) |
+| `TF_DSV41_SAMP_BATCH` | 0 or 1 (1 batches keyed sampling segments; unset or blank: 0) |
+| `TF_DSV41_DRAFT_BATCH_PROJ` | 0 (per slot), 1 (one batched projection), or check (batched plus per-slot comparison); unset or blank: 0 |
+| `TF_DSV41_SLOT_DRAFT_GROUP` | a positive whole slot group no larger than the runtime group maximum (unset: that maximum; blank refused) |
+| `TF_DSV41_ENGRAM_GATE` | 0 or 1 |
+| `TF_DSV41_ENGRAM_GATE_ROWS` | a whole count 1..4294967295 (default 128) |
+| `TF_DSV41_ENGRAM_GATE_TIMEOUT_S` | a finite number from 0 to 9223372036 (default 30) |
+| `TF_DSV41_ENGRAM_WAIT_S` | a finite number from 0 to 18446744073 (default 300) |
+| `TF_DSV41_GRAPHS_MAX` | a whole graph-cache maximum from 0 to 2147483647 (unset: 48; blank refused) |
+| `TF_DSV41_GRAPH_BUCKET` | a whole count 1..4294967295 (default 2048); graph capture refuses blank and padded text, while draft pricing trims text and treats blank as unset |
+| `TF_DSV41_GRAPH_BUCKET_GROW` | a finite graph bucket growth factor from 1 to 16 (unset: 1.25; blank refused) |
+| `TF_DSV41_GRAPH_ROWS_MAX` | a whole count 0..18446744073709551615 (default 64); graph capture requires 1–64 and refuses blank and padded text, while draft pricing trims text, treats blank as unset and clamps to 1–64 |
+| `TF_DSV41_LIN2` | 0 or off or 1 or on or lanes or linear (case-insensitive) |
+| `TF_DSV41_LIN2_PF` | 0 or 1 |
+| `TF_DSV41_LIN2_CLUSTER` | 0 or 1 |
+| `TF_DSV41_LIN2_WK` | a whole count 4 / 8 (default both) |
+| `TF_DSV41_L2PF` | 0 or off or none or false or 1 or on or true or bulk (case-insensitive) |
+| `TF_DSV41_L2PF_ROWS` | a whole count 0..4294967295 (default 16) |
+| `TF_DSV41_L2PF_MB` | any finite number (default emitter value) |
+| `TF_DSV41_L2PF_CHUNK_KB` | any finite number (default emitter value) |
+| `TF_DSV41_L2PF_PACE_GBPS` | any finite number (default emitter value) |
+| `TF_DSV41_L2PF_PACE_CTAS` | any finite number (default emitter value) |
+| `TF_DSV41_L2PF_DELAY_US` | any finite number (default emitter value) |
+| `TF_DSV41_L2PF_SITES` | comma-separated x, o or f, three entries (case-insensitive) |
+| `TF_DSV41_L2PF_PACE_SITES` | comma-separated x or f, two entries (case-insensitive) |
+| `TF_DSV41_L2PF_AT` | one comma-separated before entry (any case) (case-insensitive) |
+| `TF_DSV41_PROMPT_PROF` | 0 or 1 |
+| `TF_DSV41_PHASES` | 0 (off), 1 (wall phases), or sync (synchronized phases); unset or blank: off |
+| `TF_DSV41_PREPARED_WRITE` | 0 or 1 |
+| `TF_DSV41_PREPARED_VERIFY` | 0 or 1 |
+| `TF_DSV41_ROUND_GRAPH` | 0, 1 or split and gate separated by comma or space |
+| `TF_DSV41_ROUND_GRAPH_HEAD` | a whole count 1..4294967295 (default existing head) |
+| `TF_DSV41_SAMP_STATS` | split (statistics over every SM) or row (one CTA a row); unset or blank: split |
+| `TF_DSV41_PIECES_FLOOR` | 0 or 1 |
+| `TF_DSV41_SESSION_DISK_MIN` | a whole count 0..18446744073709551615 (default existing minimum) |
+| `TF_DSV41_SESSION_RESIDENT` | a whole idle-chat residency count from 0 to 4294967295 (unset: unlimited; 0: none idle; blank refused) |
+| `TF_DSV41_SESSION_RAM_MIB` | a whole count 0..18446744073709551615 (default existing budget) |
+| `TF_DSV41_SESSION_STAGING_MIB` | a whole session staging MiB count from 0 to 4294967295 (unset: 128; blank refused) |
+| `TF_DSV41_SESSION_DISK_GIB` | a finite number from 0 to 17179869183 (default existing budget) |
+| `TF_DSV41_SESSION_RESIDENT_GIB` | a finite nonnegative idle-resident byte budget in GiB up to 17179869183 (unset: unlimited; 0: none idle; blank refused) |
+| `TF_DSV41_ENGRAM_WARM` | 0 or 1 |
+| `TF_DSV41_STALL_EXIT_S` | whole watchdog seconds from 0 to 18446744073 (unset: no stall watchdog; blank refused) |
+| `TF_DSV41_GM_GU2` | 0 or 1 |
+| `TF_DSV41_PF_4K` | 0 or 1 |
+| `TF_DSV41_PF_4K_MEMORY_OK` | 0 or 1 |
+| `TF_DSV41_PF_OVERLAP_SITE` | 0 or 1 |
+| `TF_DSV41_PF_TBO` | 0 or 1 |
+| `TF_DSV41_INDEX_BOUND` | 0 or 1 |
+| `TF_DSV41_X3LD_EPI` | 0 or 1 |
+| `TF_DSV41_PF_DENSE` | off or 0 or no or false or fused (case-insensitive) |
+| `TF_DSV41_GM_V2` | 0 or 1 or split |
+| `TF_DSV41_PF_DENSE_CFG` | configuration id 0-7, optionally followed by group 1-1024 (default 8) |
+| `TF_DSV41_PF_OVERLAP` | a whole count 0..8 (default 0) |
+| `TF_DSV41_MHC_SITE_ROWS` | a whole count 0 or 256..4096, a multiple of 16 (default 0) |
+| `TF_DSV41_PF_TBO_GM_SMS` | a whole count 0 or 8..48 (default 0) |
+| `TF_DSV41_STREAM_RB` | a whole count 0 / 1 / 2 / 4 (default 0) |
+| `TF_DSV41_MHC_PFDEC` | a whole count 0..64 (default 0) |
+| `TF_DSV41_PREFILL` | full or replay |
+| `TF_DSV41_PROMPT_TAIL` | verify or prefill |
+| `TF_DSV41_MHC_DEFER_AT` | 0 or off or exchange (case-insensitive) |
+| `TF_DSV41_MHC_DEFER_AT_ROWS` | a whole count 0..64 (default 0) |
+| `TF_DSV41_ATTN_SPLIT` | a whole count 0..18446744073709551615 (default 0) |
+| `TF_DSV41_ATTN_ROPE` | 0 or 1 |
+| `TF_DSV41_MHC_TAIL` | 0 or 1 |
+| `TF_DSV41_MOE_BF16` | 0 or 1 |
+| `TF_DSV41_PRUNE_KIT` | 0 or 1 |
+| `TF_DSV41_RG_PRUNE` | 0 or 1 |
+| `TF_DSV41_RMS_FOLD` | 0 or 1 |
+| `TF_DSV41_CALIB` | cached or default or real or measure or zig (case-insensitive) |
+| `TF_DSV41_CALIB_SHAPE` | raw or fit (case-insensitive) |
+| `TF_DSV41_CALIB_STAT` | median or min (case-insensitive) |
+| `TF_DSV41_CALIB_REPS` | a whole count 1..50 (default 5) |
+| `TF_DSV41_CALIB_WARM` | a whole count 0..20 (default 3 raw / 2 fit) |
+| `TF_DSV41_CALIB_RECHECK` | a whole count 0..8 (default 4 raw / 2 fit) |
+| `TF_DSV41_CALIB_CYCLE` | a whole count 0..8 (default 4 raw / 0 fit) |
+| `TF_DSV41_CALIB_DEEP_REPS` | a whole count 1..50 (default 5 raw / 3 fit) |
+| `TF_DSV41_CODE_ACCEPT` | 0, 1, on, off, true or false (any case) |
+| `TF_DSV41_DRAFT_SKIP` | 0, 1, on, off, true or false (any case) |
+| `TF_DSV41_SPEC_DRAFT` | 0, 1, on, off, true or false (any case) |
+| `TF_DSV41_SPEC_NUCLEUS` | 0, 1, on, off, true or false (any case) |
+| `TF_DSV41_DEPTH` | cost or static (case-insensitive) |
+| `TF_DSV41_DRAFT_DEPTH` | a whole count 0..15 (default 5 cost / 3 static) |
+| `TF_DSV41_DEPTH_JOINT` | 0 or off or false or 1 or on or true or 2 (case-insensitive) |
+| `TF_DSV41_DEPTH_FAIR` | a finite number from 0 to 4 (default existing fair term) |
+| `TF_DSV41_DEPTH_HOST_MS` | a finite number from 0 to 100 (default existing host term) |
+| `TF_DSV41_DRAFT_PLAIN_STREAMS` | a whole count 0..16 (default 0) |
+| `TF_DSV41_LOOKUP_MIN` | a whole count 1..64 (default 4) |
+| `TF_DSV41_MAX_ROWS` | a whole count 2..16 (default 16) |
+| `TF_DSV41_TREE` | a whole count 0 / 2 / 3 / 4 (default 0) |
+| `TF_DSV41_TREE_DUP_MS` | a finite number from 0 (default 0.4) |
+| `TF_DSV41_TREE_ROWS` | a whole count 1..15 (default 4) |
+| `TF_DSV41_TREE_PC` | 0 or off or false |
+| `TF_DSV41_POST_BOOT_GIB` | a finite number from 0 (default existing budget) |
+| `TF_DSV41_BOOT_GROWTH_GIB` | a finite number from 0 (default existing budget) |
+| `TF_DSV41_SERVE_DIP_GIB` | a finite number from 0 (default existing budget) |
+| `TF_DSV41_BOOT_MEASURED` | auto or 1 or on or yes or true or 0 or off or no or false (case-insensitive) |
+| `TF_DSV41_KV_SPLIT_COMPACT` | 0 or off or no or false or 1 or on or yes or true or force (case-insensitive) |
+| `TF_DSV41_PREFILL_CHUNK` | a whole count 32..4096, a multiple of 16 (default automatic) |
+
+`TF_DSV41_GRAPH_ROWS_MAX` keeps both readers: graph capture requires 1–64, while draft pricing clamps to its window.
+`TF_DSV41_PF_4K=1` still requires `TF_DSV41_PF_4K_MEMORY_OK=1`; configured prompt rows must then equal 4096.
+Without PF_4K, prompt chunks and rows use multiples of 16 in 32–2048; the lower configured size wins.
+L2 prefetch numeric overrides must match the active emitter; its site lists keep their original fixed entry counts.
+Accept logging and prompt profiling retain presence semantics: a present `0` still enables the marker.
 
 
 ## Paged prompt states on disk

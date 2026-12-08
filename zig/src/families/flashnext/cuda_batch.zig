@@ -15,9 +15,11 @@ const batch_lanes = @import("cuda_batch_lanes.zig");
 const tiles = @import("cuda_tiles.zig");
 const tk = @import("cuda_tile_kernels.zig");
 const moe_native = @import("cuda_moe_native.zig");
-const zs = @import("cuda_zero_slice.zig");
+const round_prof = @import("cuda_round_prof.zig");
 const ops = @import("cuda_batch_ops.zig");
 const split_lane = @import("cuda_split_lane.zig");
+const gdn_launch = @import("cuda_batch_gdn_launch.zig");
+const loop_pass = @import("cuda_loop_pass.zig");
 
 const layers_n = wt.layers_n;
 const linear_n = wt.linear_n;
@@ -114,19 +116,20 @@ pub fn Pass(comptime Tri: type) type {
         prepared: bool = false,
         /// The pending write-back's branch sits in fp32 in moe_f32 (something added to it, or it is kept).
         pending_f32: bool = false,
-        /// This layer's out projection leaves part's other slices alone; its writeback adds the zero slice once.
-        zero_slices: bool = false,
         /// stageWindow queued the pass's uploads (ids, positions, n-gram rows): it launches kernels alone (graphs).
         staged: bool = false,
         /// This round's lanes take their attention in one launch a kernel (batch_lanes, TF_FLASHNEXT_ATTN_LANES).
         lanes_attn: bool = false,
+        /// The engine's part profiler (TF_FLASHNEXT_ROUND_PROFILE): null unless the switch is on.
+        prof: ?*round_prof.Prof = null,
+        /// The looped overlay's LoRAs on the step this pass runs (cuda_loop_pass.zig); null: none, the stock blocks.
+        lora: ?@import("cuda_loop_state.zig").At = null,
 
         // ---- launches ----------------------------------------------------------------------------------------
 
         /// qmm.cu's arithmetic over m rows into out (bf16) or part (fp32 K slices); returns the slices (1 when folded).
         pub fn lane(self: *Self, x: u64, xs: u64, w: Q4, out: u64, part: u64, m: usize, sk: usize) !usize {
-            if (try zs.lane(self.k, self.stream, self.s, self.zero_slices, x, w, part, m, sk)) |one| return one;
-            return tiles.matmul(self.k, self.stream, x, xs, w, out, part, self.s.native_part, m, sk);
+            return if (w.isSplitParts()) hc.laneParts(self, x, w, out, m, sk) else tiles.matmul(self.k, self.stream, x, xs, w, out, part, self.s.native_part, m, sk, tiles.reducedOk(self.tri));
         }
         pub fn sumSlices(self: *Self, part: u64, out: u64, bf16: bool, n: usize, sk: usize) !void {
             return ops.sumSlices(self.k, self.stream, part, out, bf16, n, sk);
@@ -249,6 +252,7 @@ pub fn Pass(comptime Tri: type) type {
             const pw = h.projWidth();
             const cd = h.convDim();
             _ = try self.lane(s.mixed, s.xsm, lw.proj, s.proj, s.dummy, n, 1);
+            if (self.lora) |at| try loop_pass.gdnProj(self, at, pw);
             // a lone pass keeps its projection and conv window; a shared pass keeps each lane's own
             if (self.lanes.len == 0) {
                 try self.copy(keep.proj, s.proj, n * pw * 2);
@@ -268,8 +272,8 @@ pub fn Pass(comptime Tri: type) type {
                 try late.front(self.k, self.stream, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, keep);
                 try late.chain(self.k, self.stream, s.gq, keep, self.seq.state[li].ptr, n, s.ys);
             } else if (self.lanes.len == 0) {
-                try self.gdnFront(g, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
-                try self.gdnChain(g, h, s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, keep.state_out, n, s.ys);
+                try gdn_launch.front(self, g, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
+                try gdn_launch.chain(self, g, h, s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, keep.state_out, n, s.ys);
             } else if (!try gdn_lanes.once(self, lw, layer, li)) {
                 // shared rounds: each lane's rows kept, fronted and chained on its own conv window and state
                 var row0: usize = 0;
@@ -285,8 +289,8 @@ pub fn Pass(comptime Tri: type) type {
                         try late.front(self.k, self.stream, lw, proj, l.seq.conv[li].ptr, l.rows, s.gq + qk, lk);
                         try late.chain(self.k, self.stream, s.gq + qk, lk, l.seq.state[li].ptr, l.rows, s.ys + v);
                     } else {
-                        try self.gdnFront(g, lw, proj, l.seq.conv[li].ptr, l.rows, s.gq + qk, s.gk + qk, s.gv + v, s.ggb + gb);
-                        try self.gdnChain(g, h, s.gq + qk, s.gk + qk, s.gv + v, s.ggb + gb, l.seq.state[li].ptr, lk.state_out, l.rows, s.ys + v);
+                        try gdn_launch.front(self, g, lw, proj, l.seq.conv[li].ptr, l.rows, s.gq + qk, s.gk + qk, s.gv + v, s.ggb + gb);
+                        try gdn_launch.chain(self, g, h, s.gq + qk, s.gk + qk, s.gv + v, s.ggb + gb, l.seq.state[li].ptr, lk.state_out, l.rows, s.ys + v);
                     }
                     // the lane's conv window moves on now: the gated norm below reads none of it
                     try self.shiftWindow(l.seq.conv[li].ptr, proj, pw, l.rows, gdn.taps - 1, cd);
@@ -296,43 +300,7 @@ pub fn Pass(comptime Tri: type) type {
             if (!fused) try gdn_fused.norm(g.norm, self.stream, s.ys, s.proj, lw.norm.ptr, s.gout, s.gxs, n, h);
             if (self.lanes.len == 0) try self.shiftWindow(self.seq.conv[li].ptr, s.proj, pw, n, gdn.taps - 1, cd);
             self.out_slices = try split_lane.out(self, s.gout, s.gxs, lw);
-        }
-
-        /// fn_gdn_front over `rows` projection rows after the conv window `conv`.
-        fn gdnFront(self: *Self, g: *const Gdn, lw: *const Layer, proj: u64, conv: u64, rows: usize, gq: u64, gk: u64, gv: u64, ggb: u64) !void {
-            var f: cuda.Args = .{};
-            f.add(proj);
-            f.add(conv);
-            f.add(lw.cw.ptr);
-            f.add(lw.a_log.ptr);
-            f.add(lw.dt.ptr);
-            f.add(gq);
-            f.add(gk);
-            f.add(gv);
-            f.add(ggb);
-            try cuda.launch.launch(g.front, .{ .grid = .{ .x = @intCast(rows), .y = lw.heads.nk + lw.heads.nv }, .block = .{ .x = 256 } }, self.stream, &f);
-        }
-
-        /// fn_gdn_rows over `rows` rows from `state`, in place or (state_out) to fn_gdn_rows_to's; readouts into ys.
-        fn gdnChain(self: *Self, g: *const Gdn, h: Heads, gq: u64, gk: u64, gv: u64, ggb: u64, state: u64, state_out: u64, rows: usize, ys: u64) !void {
-            var a: cuda.Args = .{};
-            a.add(gq);
-            a.add(gk);
-            a.add(gv);
-            a.add(ggb);
-            a.add(state);
-            const form = gdn.chainForm(rows, state_out, self.k.forms.gdn_chain_tpr);
-            if (form == .chain_tpr) {
-                // two threads a state row (fn_gdn_chain_tpr), fn_gdn_rows' bits; in place without a rollback copy
-                a.add(if (state_out != 0) state_out else state);
-                a.add(cint(rows));
-                a.add(ys);
-                return cuda.launch.launch(g.chain_tpr, .{ .grid = .{ .x = h.nv }, .block = .{ .x = 256 }, .shared = parts.chain_tpr_smem }, self.stream, &a);
-            }
-            if (state_out != 0) a.add(state_out);
-            a.add(cint(rows));
-            a.add(ys);
-            try cuda.launch.launch(if (form == .chain_to) g.chain_to else g.chain, .{ .grid = .{ .x = h.nv, .y = gdn.dv / 16 }, .block = .{ .x = 128 } }, self.stream, &a);
+            if (self.lora) |at| try loop_pass.outProj(self, at, s.gout, true);
         }
 
         pub fn attnBlock(self: *Self, lw: *const Layer, ai: usize) !void {
@@ -352,6 +320,7 @@ pub fn Pass(comptime Tri: type) type {
             const h = lw.heads;
             const pn = h.projN();
             _ = try self.lane(s.mixed, s.xsm, lw.proj, pa, s.dummy, n, 1);
+            if (self.lora) |at| try loop_pass.attnProj(self, at, pn);
             const qw2 = h.q * 2 * head_dim;
             const kw = h.kv * head_dim;
             try self.copyCols(pa, pn, keep.pq, qw2, qw2, n);
@@ -378,6 +347,7 @@ pub fn Pass(comptime Tri: type) type {
             const gated = if (keep.gated != 0) keep.gated else s.gated;
             try self.tri.attnGate(s.ao, pa, gated, s.gxs_attn, n, pn, h.q, head_dim);
             self.out_slices = try split_lane.out(self, gated, s.gxs_attn, lw);
+            if (self.lora) |at| try loop_pass.outProj(self, at, gated, false);
         }
 
         /// Where attnRows reads its rows' positions (16 bytes apart) and writes queries, indexer queries and outputs.
@@ -447,6 +417,7 @@ pub fn Pass(comptime Tri: type) type {
             const pairs = n * s.slots;
             try self.copy(keep.moe_x, s.mixed, n * dims * 2);
             try self.tri.routerMany(s.mixed, lw.router.ptr, s.router_l, dims, n);
+            if (self.lora) |at| try loop_pass.router(self, at);
             try self.tri.topkMany(s.router_l, s.picks, s.wts, n, s.slots);
             try self.copy(keep.moe_ids, s.picks, pairs * 4);
             try self.copy(keep.moe_wts, s.wts, pairs * 4);
@@ -493,9 +464,12 @@ pub fn Pass(comptime Tri: type) type {
             const s = self.s;
             const n = ids.len;
             const t0 = std.Io.Clock.awake.now(self.io).toNanoseconds();
-            defer if (Kernels.profile()) {
+            const prof = self.prof;
+            defer if (Kernels.profile() or prof != null) {
                 self.complete() catch {};
-                std.debug.print("batch: {d} rows at {d} in {d:.1} ms\n", .{ n, pos0, @as(f64, @floatFromInt(std.Io.Clock.awake.now(self.io).toNanoseconds() - t0)) / 1e6 });
+                const wall = @as(f64, @floatFromInt(std.Io.Clock.awake.now(self.io).toNanoseconds() - t0)) / 1e6;
+                if (Kernels.profile()) std.debug.print("batch: {d} rows at {d} in {d:.1} ms\n", .{ n, pos0, wall });
+                if (prof) |p| p.finish(.head, n, wall);
             };
             if (n == 0 or n > s.cap) return error.UnexpectedTensor;
             if (self.lanes.len > 0) {
@@ -507,6 +481,7 @@ pub fn Pass(comptime Tri: type) type {
             self.pos0 = pos0;
             self.pending = null;
             self.pending_f32 = false;
+            if (prof) |p| p.begin();
             // the gather writes the scratch's pinned rows, so the last pass's uploads must have read them first
             if (!self.prepared and !self.staged) try s.ready();
             const emb = s.hostEmb(n);
@@ -515,26 +490,19 @@ pub fn Pass(comptime Tri: type) type {
             var thread: ?std.Thread = if (self.prepared or self.staged) null else try std.Thread.spawn(.{}, Gather.main, .{&gather});
             defer if (thread) |th| th.join();
             if (!self.staged) try self.stage(ids);
-            if (self.m.table_dense) {
-                try self.tri.embedDense(s.ids, self.m.table_w, s.h, dims, streams, n);
-            } else {
-                try self.tri.embed(s.ids, self.m.table_w, self.m.table_s, self.m.table_b, s.h, dims, streams, n);
-            }
-            try @import("cuda_media.zig").inject(self.seq.media, self.lanes, self.stream, s.h, self.pos0, n);
-            for (self.m.layers, 0..) |*lw, layer| {
+            try @import("cuda_batch_input.zig").embed(self, n);
+            if (prof) |p| p.mark(.input);
+            if (self.m.loop) |lp| try loop_pass.layers(self, lp, ids, &gather, &thread) else for (self.m.layers, 0..) |*lw, layer| {
                 const keep: LayerKeep = if (self.hooks.keep) |kp| kp.layers[layer] else .{};
                 if (layer == ple_layer) {
                     if (thread) |th| th.join();
                     thread = null;
                     if (gather.failed) |err| return err;
                     if (Kernels.profile()) std.debug.print("batch: {d} rows' n-gram rows gathered on the host in {d:.1} ms\n", .{ n, @as(f64, @floatFromInt(gather.ns)) / 1e6 });
-                    if (!self.staged) {
-                        try self.upload(s.ple_emb, std.mem.sliceAsBytes(emb));
-                        try self.upload(s.ple_xs, std.mem.sliceAsBytes(xs));
-                        if (!self.prepared) try s.uploaded();
-                    }
+                    try @import("cuda_batch_input.zig").uploadNgrams(self, emb, xs);
                     if (self.pending != null) try self.writeback(0, n);
                     try self.pleBlock(lw, ids);
+                    if (prof) |p| p.mark(.input);
                 }
                 if (hc.fuses(self, lw.attn_hc, n, keep.attn_hc)) {
                     try hc.writebackNorm(self, lw.attn_hc, 0, n);
@@ -543,34 +511,29 @@ pub fn Pass(comptime Tri: type) type {
                     try self.writeback(0, n);
                     try self.readoutKeep(lw.attn_hc, 0, n, keep.attn_hc);
                 }
-                self.zero_slices = zs.usable(self.s.part_zero, keep.mix_branch, self.m.collective != null, lw.out.native != null);
                 if (lw.linear) {
                     try self.gdnBlock(lw, layer, wt.linearIndex(layer), keep);
                 } else {
                     try self.attnBlockKeep(lw, wt.attnIndex(layer), keep);
                 }
+                if (prof) |p| p.mark(.attn);
                 if (keep.mix_branch != 0) try self.sumSlices(s.part, keep.mix_branch, true, n * dims, self.out_slices);
-                const sl = zs.slices(self.zero_slices, s.cap, n, self.out_slices);
-                self.zero_slices = false;
-                if (layer + 1 == self.m.layers.len and self.unreadTail()) break; // head(.none) reads none of these rows
+                const rs = n * dims;
+                if (layer + 1 == self.m.layers.len and @import("cuda_batch_input.zig").unreadTail(self)) break; // head(.none) reads none of these rows
                 if (hc.fuses(self, lw.mlp_hc, n, keep.mlp_hc)) {
-                    try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, sl.stride, n, dims, streams, 4, 1, 1, sl.count);
+                    try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, rs, n, dims, streams, 4, 1, 1, self.out_slices);
                     try hc.readoutNative(self, lw.mlp_hc, 0, n);
                 } else {
-                    try self.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", sl.stride, n, dims, streams, 4, 1, 1, sl.count);
+                    try self.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", rs, n, dims, streams, 4, 1, 1, self.out_slices);
                     try self.readoutKeep(lw.mlp_hc, 0, n, keep.mlp_hc);
                 }
+                if (prof) |p| p.mark(.readout);
                 try self.moeBlockKeep(lw, keep);
                 try self.moeAdds(layer, keep);
+                if (prof) |p| p.mark(.moe);
                 self.pending = layer;
             }
             try self.head(logits_host);
-        }
-
-        /// A non-final prompt chunk on one rank that nothing taps: its last layer's MLP stream and experts go unread.
-        fn unreadTail(self: *const Self) bool {
-            const h = self.hooks;
-            return self.m.collective == null and h.logits == .none and h.streams == 0 and h.keep == null and h.moe_add == null;
         }
 
         pub fn complete(self: *Self) !void {
@@ -596,4 +559,5 @@ pub fn Pass(comptime Tri: type) type {
 
 test {
     _ = @import("cuda_paging_batch_test.zig");
+    _ = @import("cuda_single_slice_test.zig");
 }

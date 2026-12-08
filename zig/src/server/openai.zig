@@ -58,7 +58,7 @@ pub fn post(srv: *Server, conn: *Conn, a: Allocator, is_chat: bool) void {
     };
     if (@import("auth_scope.zig").witnessDenial(conn.key_scopes, body)) |why| return @import("auth_scope_reply.zig").deny(conn, false, why);
     var client: ClientOut = .{ .conn = conn, .a = a, .startup_at = startup_at };
-    run(srv, a, client.out(), .{ .conn = conn }, is_chat, body);
+    run(srv, a, client.out(), .{ .conn = conn, .delta = is_chat and srv.config.sse_keepalive_delta }, is_chat, body);
 }
 
 /// Whether the client has gone, read between rounds (Python's socket_cancellation).
@@ -103,6 +103,13 @@ pub const Plan = struct {
     prompts: []const []const u8 = &.{}, // a raw completion's list of prompts, each its own choice (prompt_list.zig)
     choices: u32 = 1, // ``n``: engine requests on the one prompt (choices.zig)
 };
+
+/// The body's sampling and grammar fields: the first fields the chat route renders and samples with.
+pub fn copiedFields(cx: *Cx, body: Value) errors.Refused!*json.Object {
+    const sampling = try json.newObject(cx.a);
+    for ([_][]const u8{ "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "seed", "priority", "model", "draft", "thinking_budget", "ignore_eos", "return_token_ids", "return_progress", "stop", "grammar_budget", "deadline_s" } ++ grammar.fields) |k| if (body.get(k)) |v| try sampling.put(cx.a, k, v);
+    return sampling;
+}
 
 /// A chat body checked as a chat completion's is, for routes that render it without a reply (/v1/imprint).
 pub fn chatInput(srv: *Server, cx: *Cx, raw: Value) errors.Refused!chat.Input {
@@ -149,8 +156,7 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
     if (body.get("temperature")) |t| if (t.truthy()) {
         input.temperature = if (t == .float) t.float else std.fmt.parseFloat(f64, t.int) catch 0;
     };
-    const sampling = try json.newObject(cx.a);
-    for ([_][]const u8{ "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "seed", "priority", "model", "draft", "thinking_budget", "ignore_eos", "return_token_ids", "return_progress", "stop", "grammar_budget", "deadline_s" } ++ grammar.fields) |k| if (body.get(k)) |v| try sampling.put(cx.a, k, v);
+    const sampling = try copiedFields(cx, body);
     try grammar.refusal(cx, body);
     if (input.tools.len > 0 and try tool_specs.choiceRequiresCall(cx.a, body.get("tool_choice"))) try sampling.put(cx.a, "tool_call_required", .{ .bool = true });
     if (body.field("parallel_tool_calls")) |p| if (p == .bool and !p.bool) try sampling.put(cx.a, "tool_call_single", .{ .bool = true });
@@ -170,6 +176,7 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
         return cx.refuse("return_progress cannot be served with n above 1 or a list of prompts");
     input.logprobs = logprobs;
     input.cache_salt = try @import("cache_salt.zig").field(&srv.tool_ids, cx, body);
+    input.keep_seconds = try @import("keep_seconds.zig").field(srv.config.confidential_keep_seconds, cx, body);
     input.kept_probs = try @import("kept_probs.zig").asked(cx, body, logprobs);
     try @import("completion_echo.zig").plan(srv, cx, body, &input, !is_chat, streamed);
     var policy: tool_stream.Policy = .{};
@@ -226,7 +233,10 @@ pub fn runNamed(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool,
     cancel_ids.registry.add(srv.io, &names, &asked);
     defer cancel_ids.registry.remove(srv.io, &names, &asked);
     p.input.cancel = &asked.asked;
-    p.input.cache_salt = @import("cache_salt.zig").ofRequest(srv, p.input.cache_salt, gone.conn.key_digest);
+    p.input.cache_salt = if (p.input.keep_seconds > 0)
+        @import("keep_seconds.zig").keepSalt(&srv.tool_ids, p.input.cache_salt, gone.conn.key_digest)
+    else
+        @import("cache_salt.zig").ofRequest(srv, p.input.cache_salt, gone.conn.key_digest);
     if (p.prompts.len > 0) return prompt_list.run(srv, a, observed, gone, p, p.prompts, raw);
     if (p.choices > 1) return @import("choices.zig").run(srv, a, observed, gone, is_chat, p, raw);
     if (srv.config.journal != null or srv.config.request_log_replies) p.input.trace = &trace;
@@ -521,6 +531,8 @@ pub const Run = struct {
         live.out = r.out;
         live.opened = &sink_state.opened;
         live.every_ns = @intFromFloat(r.srv.config.sse_keepalive_s * std.time.ns_per_s);
+        var beat: @import("keepalive_delta.zig").Beat(Out) = .{ .to = r.out, .a = a, .id = r.id, .created = r.created, .model = r.plan.named };
+        if (gone.delta) live.out = beat.out();
         var reply = (if (r.turn) |t| cortheon.loop.stream(t, r.srv, &cx, &r.plan.input, prepared, sink, live) else chat.generate(r.srv, &cx, prepared, sink, live)) catch |e| {
             if (!sink_state.opened) {
                 if (e == error.Refused and cx.kind == .context_length) return r.streamedContext(&cx, tools, field);

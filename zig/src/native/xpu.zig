@@ -201,6 +201,7 @@ fn openLanes(gpa: Allocator, io: std.Io, runner: *xq.Runner, drafter: ?*Drafter,
     errdefer h.cfg.deinit(gpa);
     h.wall = .{ .io = io };
     h.core = lanes.Engine.init(gpa, &h.cfg, if (h.wrap) |*w| w.backend() else h.back.backend(), h.wall.clock());
+    h.back.core = &h.core;
     errdefer h.core.deinit();
     // the engine cuts its prompts on its own grid from position 0 (prefill_step 0): the same ids give the same bits
     h.host = api.LaneHost.init(gpa, io, &h.core, laneInfo(slots, context, if (drafter != null) .{ .kind = "DFlash2", .name = o.drafter_name orelse o.drafter orelse "" } else null));
@@ -218,6 +219,11 @@ fn openLanes(gpa: Allocator, io: std.Io, runner: *xq.Runner, drafter: ?*Drafter,
     try h.host.start();
     std.log.info("qwen27-xpu: tp={d}, {d} streams of {d} tokens{s}", .{ runner.tp, slots, context, if (drafter != null) ", DFlash2 trees for a lone stream" else "" });
     return .{ .engine = h.host.engine(), .close = LaneServed.close, .ctx = h };
+}
+
+fn biasCorrEnvEnabled() bool {
+    const v = std.c.getenv("XPU_BIASCORR_FILE") orelse return false;
+    return std.mem.span(v).len != 0;
 }
 
 pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
@@ -240,6 +246,10 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     }
     if (o.vision != null) {
         problem.* = "--vision: the native Intel GPU engine reads text only";
+        return null;
+    }
+    if (biasCorrEnvEnabled() and !std.mem.eql(u8, o.model_type, "qwen3_5")) {
+        problem.* = try std.fmt.allocPrint(a, "UnsupportedBiasCorrFamily: XPU_BIASCORR_FILE is set, but {s} does not consume fused BiasCorr", .{o.model_type});
         return null;
     }
     if (nem.serves(o.model_type)) {

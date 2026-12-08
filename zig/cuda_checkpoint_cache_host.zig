@@ -50,17 +50,17 @@ const mm = "families/minimax_m3/";
 const glm = "families/glm/";
 
 test "CUDA load cache: Qwen dense backbone closes after all load reads" {
-    try scope(qwen ++ "cuda_engine.zig", "initStage", "ck");
+    try scope(qwen ++ "cuda_engine.zig", "initFull", "ck");
     try scope(qwen ++ "cuda_train_load.zig", "weights", "ck");
 }
 test "CUDA load cache: Qwen MoE backbone and its separate heads" {
-    try scope(qwen ++ "cuda_engine.zig", "initStage", "ck");
+    try scope(qwen ++ "cuda_engine.zig", "initFull", "ck");
     try scope(qwen ++ "cuda_mtp_weights.zig", "load", "ck");
     try scope(qwen ++ "cuda_mtp_bf16.zig", "load", "ck");
     try scope(qwen ++ "cuda_draft_weights.zig", "load", "ck");
 }
 test "CUDA load cache: Qwen EXL3 shares the backbone checkpoint owner" {
-    try scope(qwen ++ "cuda_engine.zig", "initStage", "ck");
+    try scope(qwen ++ "cuda_engine.zig", "initFull", "ck");
 }
 test "CUDA load cache: Gemma backbone, vision and both draft loaders" {
     try scope(gemma ++ "cuda_weights.zig", "loadConfig", "ck"); // load reads the config, then calls it
@@ -147,7 +147,10 @@ test "CUDA load cache: every TP load scope defers file advice through all-rank r
     const identity = @embedFile("src/core/checkpoint_identity.zig");
     try t.expect(std.mem.indexOf(u8, identity, "@import(\"checkpoint_drop.zig\").range(f, at, n)") != null);
     const pack = @embedFile("src/families/deepseek_v41/pack.zig");
-    try t.expect(std.mem.indexOf(u8, pack, "checkpoint.cache.range(file, offset, len)") != null);
+    try t.expectEqual(@as(usize, 2), std.mem.count(u8, pack, "file.dropCache("));
+    const reader = @embedFile("src/families/deepseek_v41/pack_read.zig");
+    try t.expect(std.mem.indexOf(u8, reader, "core.checkpoint.cache.range(file, offset, len)") != null);
+    try t.expect(std.mem.indexOf(u8, reader, "fadvise") == null);
     const cache = @embedFile("src/core/checkpoint_cache.zig");
     try t.expect(std.mem.indexOf(u8, cache, "@import(\"checkpoint_drop.zig\").drop(file)") != null);
 }

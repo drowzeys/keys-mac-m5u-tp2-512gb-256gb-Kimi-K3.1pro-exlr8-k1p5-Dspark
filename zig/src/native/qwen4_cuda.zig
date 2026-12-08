@@ -10,6 +10,10 @@ const P = struct {
     const Self = @This();
     pub const Engine = F.engine.Engine(G);
     pub const Drawer = F.cuda_draw.Drawer(C, L, B);
+    pub const DraftKernels = F.cuda_dflash2_kernels.Kernels(C);
+    pub fn draftKernelBytes() usize {
+        return F.cuda_dflash2_kernels.device_bytes;
+    }
     a: std.mem.Allocator,
     driver: C.Driver,
     context: C.Context,
@@ -42,9 +46,24 @@ const P = struct {
         const pool = try @import("cuda_family_memory.zig").pool(arena.allocator(), io, &p.context, &why) orelse return error.Qwen4MemoryBudget;
         return pool.room(C.usage(false).device);
     }
+    pub fn sharedPool(p: *Self) !bool {
+        return try p.context.attribute(.integrated) != 0;
+    }
+    pub fn pinnedRoom(_: *Self, a: std.mem.Allocator, io: std.Io) !u64 {
+        const memory = @import("cuda_memory.zig");
+        const text = memory.procText(a, io, "/proc/meminfo") orelse return error.Qwen4PinnedBudgetUnavailable;
+        defer a.free(text);
+        const host = try memory.counts(true, .{ .total = 0, .available = 0 }, text);
+        const reserve = try memory.reserveBytes(@import("sys").environment.rawText("TENSORFOLD_MEMORY_RESERVE_GIB"), host.total, true);
+        return host.available -| reserve;
+    }
     const Loader = struct {
         pub fn load(_: @This(), a: std.mem.Allocator, b: *B, c: *const F.Config, problem: *F.Problem) !G {
-            return G.load(a, b, c, problem, .{ .projection = C.kernels.qwen4_projection, .hc_scalar = C.kernels.qwen4_hc, .hc = C.kernels.flashnext_hc, .gdn = C.kernels.qwen4_gdn, .attention = C.kernels.flashnext_attn, .batch = C.kernels.flashnext_batch, .ple = C.kernels.qwen4_ple }, .hf);
+            var g = try G.load(a, b, c, problem, .{ .projection = C.kernels.qwen4_projection, .hc_scalar = C.kernels.qwen4_hc, .hc = C.kernels.flashnext_hc, .gdn = C.kernels.qwen4_gdn, .attention = C.kernels.flashnext_attn, .batch = C.kernels.flashnext_batch, .ple = C.kernels.qwen4_ple }, .hf);
+            // TF_PLE_READAHEAD=0 reads PLE rows unadvised; the startup check refuses text other than 0 or 1
+            g.ple_readahead = @import("sys").environment.read(bool, "TF_PLE_READAHEAD", true) catch true;
+            if (F.profile.requested()) |every| g.profile = .{ .every = every };
+            return g;
         }
     };
     pub fn loader(_: *Self) Loader {
@@ -52,6 +71,10 @@ const P = struct {
     }
     pub fn drawer(p: *Self, _: std.mem.Allocator, vocab: usize, rows: usize, streams: usize) !Drawer {
         return Drawer.load(&p.storage, vocab, rows, streams, C.kernels.sample, C.kernels.torch_argmax);
+    }
+    /// --drafter's DFlash2 kernels on the engine's stream; Inkling's images lend top-16 and tiled multi-row bf16 dots.
+    pub fn draftKernels(p: *Self, a: std.mem.Allocator) !*DraftKernels {
+        return DraftKernels.load(a, &p.storage, .{ .draft = C.kernels.qwen4_dflash2, .topk = C.kernels.inkling2_dflash2, .rows = C.kernels.inkling2_rows });
     }
     pub fn healthy(p: *const Self) bool {
         return p.context.healthy();
@@ -90,7 +113,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: Api.Ope
     };
     var p: F.Problem = .{};
     return Native.open(gpa, io, o, &p) catch |err| {
-        problem.* = try std.fmt.allocPrint(a, "Qwen4 CUDA refused {s}: {s}", .{ if (p.name().len > 0) p.name() else "native load", @errorName(err) });
+        problem.* = try std.fmt.allocPrint(a, "Qwen4 CUDA refused {s}: {s}{s}", .{ if (p.name().len > 0) p.name() else "native load", @errorName(err), p.fit_hint[0..p.fit_hint_len] });
         return null;
     };
 }

@@ -71,7 +71,11 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "shaders", .module = shaders_mod }},
     });
     const bounds_test = b.addTest(.{ .root_module = bounds_mod, .filters = &.{"TFP5 header:"} });
-    b.step("test-tfq5-bounds-host", "Run TFQ5 header bounds tests without a GPU").dependOn(&b.addRunArtifact(bounds_test).step);
+    const bounds_step = b.step("test-tfq5-bounds-host", "Run TFQ header and shard bounds tests without a GPU");
+    bounds_step.dependOn(&b.addRunArtifact(bounds_test).step);
+    const tfpn_mod = b.createModule(.{ .root_source_file = b.path("src/tfq3.zig"), .target = b.graph.host, .optimize = .Debug, .link_libc = true });
+    const tfpn_test = b.addTest(.{ .root_module = tfpn_mod, .filters = &.{"tfpnShardSpans refuses"} });
+    bounds_step.dependOn(&b.addRunArtifact(tfpn_test).step);
 
     const test_filter = b.option([]const u8, "test-filter", "Only tests containing this text");
     const mla_fixture = b.createModule(.{ .root_source_file = b.path("../../zig/mla_published_fixture.zig") });
@@ -135,6 +139,14 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&ergo_ref.step);
     b.step("test-ergo-ref-host", "Ergo's bf16 roundings in its reference math, without Metal").dependOn(&ergo_ref.step);
 
+    const st_ref = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/safetensors.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .link_libc = true,
+    }) }));
+    test_step.dependOn(&st_ref.step);
+    b.step("test-safetensors-host", "Safetensors header and packed-embedding checks, without Metal").dependOn(&st_ref.step);
     const pack_test = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/pack_validate.zig"),
         .link_libc = true,
@@ -151,6 +163,14 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "shaders", .module = shaders_mod }},
     }), .filters = &.{"packQkExperts"} });
     pack_validate_step.dependOn(&b.addRunArtifact(pack_experts_test).step);
+    const affine_spec_test = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/affine_spec_test.zig"),
+        .link_libc = true,
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .imports = &.{.{ .name = "shaders", .module = shaders_mod }},
+    }), .filters = &.{"affineSpecOf"} });
+    pack_validate_step.dependOn(&b.addRunArtifact(affine_spec_test).step);
     const loader_check = b.addObject(.{ .name = "weights-loader-check", .root_module = b.createModule(.{
         .root_source_file = b.path("src/weights_loader_check.zig"),
         .target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .macos }),

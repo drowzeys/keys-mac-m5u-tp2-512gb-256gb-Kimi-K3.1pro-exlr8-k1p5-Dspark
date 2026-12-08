@@ -50,7 +50,7 @@ pub const FakeDrafter = struct {
     }
 
     pub fn drafter(x: *FakeDrafter) dr.Drafter {
-        return .{ .ptr = x, .vtable = &.{ .taps = taps, .facts = facts, .open = open, .absorb = absorb, .hold = hold, .held = held, .release = release } };
+        return .{ .ptr = x, .lazy = x.facts_.lazy_rows > 0, .vtable = &.{ .taps = taps, .facts = facts, .open = open, .absorb = absorb, .hold = hold, .held = held, .release = release } };
     }
 
     fn self(ptr: *anyopaque) *FakeDrafter {
@@ -274,10 +274,11 @@ pub fn base() Model {
     return .{ .exact_width = 16, .gpu_tokens = true, .window_costs = &costs, .hidden_rows = true, .batch_rows = 32, .max_streams = 8 };
 }
 
+pub var lazy_rows: u32 = 0; // Facts.lazy_rows of run's drafter (drafted_lazy_test sets it)
 pub fn run(cases: []const Case, mode: Mode, batched: bool) !Out {
     var target: fake.Fake = .{ .gpa = gpa };
     defer target.deinit();
-    var head: FakeDrafter = .{ .facts_ = .{ .depth = 6, .step_ms = 0.5, .batched = batched } };
+    var head: FakeDrafter = .{ .facts_ = .{ .depth = 6, .step_ms = 0.5, .batched = batched, .lazy_rows = lazy_rows } };
     var strict: Strict = .{ .inner = target.backend() };
     defer strict.deinit();
     var target_backend = strict.backend();
@@ -285,7 +286,7 @@ pub fn run(cases: []const Case, mode: Mode, batched: bool) !Out {
     target_backend.penalties = mode == .wrapped_early;
     var wrapped = try Drafted.init(gpa, target_backend, head.drafter());
     defer wrapped.deinit();
-    try std.testing.expectEqual(mode == .wrapped_early, wrapped.backend().first_before_draft);
+    try std.testing.expectEqual(mode == .wrapped_early or lazy_rows > 0, wrapped.backend().first_before_draft);
     try std.testing.expectEqual(mode == .wrapped_early, wrapped.backend().penalties);
     var m = base();
     m.root_copies = cases[0].root_copies;
@@ -340,7 +341,6 @@ pub const p1 = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5 };
 const p2 = [_]u32{ 2, 7, 1, 8, 2, 8, 1, 8, 2, 8, 4, 5, 9 };
 pub const long = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3, 2, 3, 8, 4 };
 pub const sampled: Sampling = .{ .seed = 5, .temperature = 0.7, .top_k = 0, .top_p = 0.95 };
-
 test "drafts off on the wrapped backend never reach the drafter" {
     for ([_]?Sampling{ null, sampled }) |s| {
         const off = try run(&.{.{ .prompt = &p1, .sampling = s, .drafts = false }}, .wrapped, false);
@@ -352,7 +352,6 @@ test "drafts off on the wrapped backend never reach the drafter" {
         try std.testing.expectEqual(@as(u32, 0), h.opens + h.absorbs + h.holds + h.helds + h.releases);
     }
 }
-
 test "shared rounds commit what each stream commits alone, and reach the drafter as one batch" {
     const together = try run(&.{ .{ .prompt = &p1 }, .{ .prompt = &p2, .sampling = sampled, .max_new = 30 } }, .wrapped, true);
     defer freeOut(together);
@@ -365,7 +364,6 @@ test "shared rounds commit what each stream commits alone, and reach the drafter
     try std.testing.expect(together.head.widest_hold >= 2); // both streams' drafts in one hold
     try std.testing.expect(together.head.helds <= together.rounds); // at most one readback a verify
 }
-
 test "a restored prompt, part or whole: the drafter starts past it and the output is the one-token decode" {
     for ([_]u32{ 12, long.len }) |at| {
         for ([_]?Sampling{ null, sampled }) |s| {
@@ -570,6 +568,7 @@ test "the early first token equals the late one after a complete prompt restore"
 }
 
 test {
+    _ = @import("drafted_shared_costs_test.zig");
     _ = @import("drafted_role_test.zig");
     _ = @import("drafted_rows_test.zig");
     _ = @import("drafted_step_test.zig");

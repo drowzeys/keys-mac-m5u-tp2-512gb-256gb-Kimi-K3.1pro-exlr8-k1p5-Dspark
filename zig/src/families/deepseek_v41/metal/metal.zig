@@ -7,6 +7,7 @@ pub const glue = @import("glue.zig");
 pub const mv = @import("mv.zig");
 pub const mv_mma = @import("mv_mma.zig");
 pub const weights = @import("weights.zig");
+pub const fsr = @import("fsr.zig");
 pub const mapped = @import("mapped.zig");
 pub const model_weights = @import("model_weights.zig");
 pub const kv = @import("kv.zig");
@@ -26,6 +27,7 @@ pub const prompt = @import("prompt.zig");
 pub const prompt_layer = @import("prompt_layer.zig");
 pub const prompt_scratch = @import("prompt_scratch.zig");
 pub const dspark = @import("dspark.zig");
+pub const markov = @import("markov.zig");
 pub const dspark_plan = @import("dspark_plan.zig");
 pub const dspark_stage = @import("dspark_stage.zig");
 pub const dspark_weights = @import("dspark_weights.zig");
@@ -46,9 +48,17 @@ pub const vision_prep = @import("vision_prep.zig");
 pub const vision_rows = @import("vision_rows.zig");
 pub const vision_prepare = @import("vision_prepare.zig");
 pub const boot = @import("boot.zig");
+pub const pocket = @import("pocket.zig");
 pub const calib = @import("calib.zig");
+pub const exl3_lane = @import("exl3_lane.zig");
+pub const experts_exl3 = @import("experts_exl3.zig");
+pub const weights_exl3 = @import("weights_exl3.zig");
+pub const moe_exl3 = @import("moe_exl3.zig");
+pub const exl3_fixture = @import("exl3_fixture.zig");
 
 test {
+    _ = fsr;
+    _ = @import("published_admission_test.zig");
     std.testing.refAllDecls(@This());
     _ = ctx;
     _ = forward;
@@ -65,4 +75,8 @@ test {
     _ = @import("round_prof.zig");
     _ = pool;
     _ = pool_bufs;
+}
+
+test {
+    _ = pocket;
 }

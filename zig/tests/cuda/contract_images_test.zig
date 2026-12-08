@@ -49,8 +49,8 @@ test "contract image: all Qwen4 launches select their own embedded images" {
         try names.put(std.testing.allocator, r.launch.image, {});
         count += 1;
     }
-    // 32 existing launches and the two routed kernels with four controls each.
-    try std.testing.expectEqual(@as(usize, 42), count);
+    // 32 existing launches, two routed kernels with four controls each, and the EXLR8 job builder.
+    try std.testing.expectEqual(@as(usize, 43), count);
     try std.testing.expectEqual(@as(usize, 4), names.count());
 }
 
@@ -58,4 +58,11 @@ test "contract image: every registered CUDA launch and control selects its own i
     const registry = @import("core").contract.registry;
     for (registry.all_cuda ++ registry.cuda_controls) |r|
         try std.testing.expectEqualStrings(r.launch.image, try resolve(r.launch.image));
+}
+
+test "contract image: EXLR8 projection and dense launches select distinct matching bytes" {
+    for ([_][]const u8{ "exlr8", "exlr8_dense" }) |name|
+        try std.testing.expectEqualStrings(name, try resolve(name));
+    for ([_][]const u8{ "exlr8_dens", "EXLR8", "exlr8_controls" }) |name|
+        try std.testing.expectError(error.UnknownContractImage, resolve(name));
 }

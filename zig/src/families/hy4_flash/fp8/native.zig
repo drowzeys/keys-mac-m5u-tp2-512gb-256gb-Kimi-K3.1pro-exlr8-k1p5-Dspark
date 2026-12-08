@@ -12,6 +12,7 @@ const be = @import("backend.zig");
 const snap = @import("snap.zig");
 const cuda_tp = @import("tp.zig");
 const cuda_pages = @import("pages.zig");
+const cvis = @import("vision.zig");
 const kp = core.kv_prompts;
 
 pub const model_type = "hy_v4_flash";
@@ -43,6 +44,7 @@ pub const Options = struct {
     master_port: u16 = 29550,
     precision: ?enum { full } = null,
     room: ?Room = null,
+    vision: ?cvis.Limits = null,
 };
 
 pub const Loaded = struct {
@@ -59,11 +61,13 @@ pub const Loaded = struct {
     per_request: ?kv.PerRequest = null,
     peer_room: ?cuda_tp.PeerRoom = null,
     follow: ?*const fn (*anyopaque) anyerror!void = null,
+    vision: ?*cvis.Vision = null,
 };
 
 const Owned = struct {
     gpa: std.mem.Allocator,
     tp_sess: ?*cuda_tp.Session = null,
+    vis: ?*cvis.Vision = null,
     k: fwd.AllKernels,
     s: cuda.Stream,
     m: *fwd.Model,
@@ -85,6 +89,13 @@ pub fn placementWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8,
     const mode = fwd.parseEngramMode() catch .nvme;
     const e_bytes: u64 = if (mode == .resident) (memory.engramTableBytes(c, rank, world, if (c.engram_fp8_embedding) .packed_ else .stored) catch 0) else 0;
     return w_bytes + e_bytes;
+}
+
+/// Rank-0 device bytes reserved for `vit.*` weights + scratch when `--vision` is active.
+pub fn visionBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, rank: usize, _: usize) !u64 {
+    if (rank != 0) return 0;
+    const vc = (try cvis.Config.read(gpa, io, dir)) orelse return 0;
+    return @intCast(cvis.weightArenaBytes(vc) + cvis.scratchArenaBytes(vc, @import("../vision_config.zig").max_patches));
 }
 
 pub fn benchmark(ptr: *anyopaque) struct { ranks: ?u32, group: ?[]const u8 } {
@@ -120,7 +131,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     }
     errdefer if (own.tp_sess) |ts| ts.close();
 
-    own.k = try fwd.AllKernels.load(ctx);
+    own.k = try fwd.AllKernels.load(ctx, try @import("../fp8_weights.zig").Stored.read(gpa, io, dir));
     errdefer own.k.deinit();
     own.s = try cuda.Stream.init(ctx.d, false);
     errdefer own.s.deinit();
@@ -136,6 +147,11 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     errdefer own.m.deinit();
     own.b = try be.Backend.init(gpa, own.m, &own.k, own.s, priority_copies);
     errdefer own.b.deinit();
+    if (o.vision) |vlim| {
+        own.vis = try cvis.Vision.open(gpa, io, ctx.d, dir, o.rank, vlim);
+        own.b.vis = own.vis;
+    }
+    errdefer if (own.vis) |v| v.deinit();
     if (on_pages) {
         try own.m.openSeqPaged(0, own.m.context);
     }
@@ -158,7 +174,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
             o.context,
             if (false) "fp8" else "bf16",
             on_pages,
-            false,
+            own.vis != null,
             @tagName(engram_mode),
             @as(f64, @floatFromInt(fixed)) / (1 << 20),
             tok,
@@ -183,6 +199,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         },
         .peer_room = peer_room,
         .follow = if (o.rank > 0) followRank else null,
+        .vision = own.vis,
     };
 }
 
@@ -223,6 +240,7 @@ fn followRank(ptr: *anyopaque) anyerror!void {
 fn release(ptr: *anyopaque) void {
     const own: *Owned = @ptrCast(@alignCast(ptr));
     const gpa = own.gpa;
+    if (own.vis) |v| v.deinit();
     own.b.deinit();
     own.m.deinit();
     own.s.deinit();
@@ -274,6 +292,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
     return switch (err) {
         error.Hy4RequiresSm121 => "Hy4-flash on CUDA targets GB10 (sm_121) only",
         error.Hy4UnsupportedWorld => "--tp: Hy4-flash on CUDA supports 1, 2 or 4 tensor-parallel ranks (--tp 2 or --tp 4)",
+        error.Fp8EngramNeedsPack => "this build's Engram tables are e4m3 rows (an NVFP4 build): pack them with tf-hy4-engram-pack and set TF_HY4_ENGRAM_DIR; engram_fp8_embedding false reads bf16 tables only",
         error.MissingEngramPackDir => "Hy4-flash requires packed Engram files (engram_layer{1,11,21,31}.hy4e): build with zig build hy4-engram-pack, run tf-hy4-engram-pack pack, and set TF_HY4_ENGRAM_DIR",
         error.BadCheckpointDigest => "TENSORFOLD_CHECKPOINT_SHA256 must be a 64-character hex SHA-256 digest",
         error.RankIdentityMismatch => "Hy4-flash TP ranks disagree on checkpoint digest, config, binary, context, or Engram mode",
@@ -282,6 +301,9 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.OutOfDeviceMemory => "insufficient device memory across ranks for this request's KV cache; retry when a stream finishes",
         error.NoHy4Vision => "this Hy4-flash checkpoint carries no vision_config (or server was started without --vision)",
         error.UnsupportedHy4Vision => "--vision: this checkpoint's vision_config differs from Hy4-flash's 27-layer 1152-wide ViT",
+        error.Hy4VisionRope2dPercent => "--vision: vision_config.rope_2d_percent must be 1.0",
+        error.Hy4VisionRope2dTheta => "--vision: vision_config.rope_2d_theta must be 10000.0",
+        error.Hy4VisionFullAttention => "--vision: vision_config.vision_full_attention must be false",
         error.Hy4VideoUnsupported => "video inputs are not served on Hy4-flash CUDA yet; send images or text",
         error.PastContext => "--context exceeds Hy4-flash's max_position_embeddings (1,048,576)",
         error.KvShareWithoutPages => "TF_KV_SHARE keeps Hy4-flash's prompts as pool pages, and TF_HY4_KV_PAGES=0 turns pages off: unset one of the two",
@@ -299,4 +321,13 @@ test "admit enforces sm_121 and world in {1, 2, 4}" {
     try std.testing.expectError(error.Hy4UnsupportedWorld, admit(121, 3, 0));
     try std.testing.expectError(error.BadRank, admit(121, 2, 2));
     std.testing.refAllDecls(@This());
+}
+
+test "a vision refusal's explanation names the field and the supported value" {
+    const t = std.testing;
+    try t.expectEqualStrings("--vision: vision_config.rope_2d_percent must be 1.0", explain(null, error.Hy4VisionRope2dPercent).?);
+    try t.expectEqualStrings("--vision: vision_config.rope_2d_theta must be 10000.0", explain(null, error.Hy4VisionRope2dTheta).?);
+    try t.expectEqualStrings("--vision: vision_config.vision_full_attention must be false", explain(null, error.Hy4VisionFullAttention).?);
+    // the ViT-size message keeps its own error
+    try t.expectEqualStrings("--vision: this checkpoint's vision_config differs from Hy4-flash's 27-layer 1152-wide ViT", explain(null, error.UnsupportedHy4Vision).?);
 }

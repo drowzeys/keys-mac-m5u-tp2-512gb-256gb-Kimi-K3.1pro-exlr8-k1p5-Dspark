@@ -57,6 +57,7 @@ pub const ane = struct {
     pub const Request = real.ane.Request;
     pub const Surface = struct { buffer: Buffer };
 };
+pub const ane_share = real.ane_share;
 pub const MappedFile = real.MappedFile;
 pub const clock = struct {
     pub fn seconds() f64 {
@@ -292,6 +293,13 @@ pub const BlitEncoder = struct {
         }
         std.mem.copyForwards(u8, to.contents()[out..][0..n], from.contents()[at..][0..n]);
         e.record.copies += 1;
+    }
+    pub fn fill(e: BlitEncoder, buffer: Buffer, at: usize, n: usize, value: u8) void {
+        if (at > buffer.length() or n > buffer.length() - at) {
+            e.record.bad += 1;
+            return;
+        }
+        @memset(buffer.contents()[at..][0..n], value);
     }
     pub fn end(_: BlitEncoder) void {}
 };

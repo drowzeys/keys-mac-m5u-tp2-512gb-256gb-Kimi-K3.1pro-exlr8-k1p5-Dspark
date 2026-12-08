@@ -92,6 +92,7 @@ fn session(engine: *prompt.Engine, rank: usize, pair: *[2]c_int) !ranks.Session 
     var s: ranks.Session = .{ .gpa = std.testing.allocator, .rank = rank, .link = .{ .fd = pair[0] }, .collective = undefined, .engine = engine };
     s.collective.failed = false;
     s.collective.round_graph = null;
+    s.collective.roce = null;
     s.collective.comm = @ptrFromInt(0x1000);
     s.collective.link = .{ .fd = pair[0] };
     s.collective.timeout_ms = 1000;
@@ -114,6 +115,7 @@ test "a leader whose peer leaves after the image broadcast is enqueued drains be
     var engine: prompt.Engine = undefined;
     engine.driver = &d;
     engine.stream = &stream;
+    engine.carve = null;
     var pair: [2]c_int = undefined;
     var s = try session(&engine, 0, &pair);
     defer close(pair);
@@ -135,6 +137,7 @@ test "a follower whose image broadcast fails after it is enqueued keeps the feat
     var engine: prompt.Engine = undefined;
     engine.driver = &d;
     engine.stream = &stream;
+    engine.carve = null;
     var v: images.Vision = undefined;
     v.a = a;
     v.limits = .{};

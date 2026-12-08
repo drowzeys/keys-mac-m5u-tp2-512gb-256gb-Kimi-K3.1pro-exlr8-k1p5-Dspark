@@ -38,6 +38,7 @@ pub const formats: []const []const u8 = &.{ "mlx-q4g64", "exl3", "tfq3", "tfq5",
 pub const default_context: i64 = 32768;
 /// A plain BF16 checkpoint's preflight counts its text tensors, not the tower and MTP in its shards.
 pub const textWeightBytes = @import("cuda_bf16_bytes.zig").textWeightBytes;
+pub const adapterWeightBytes = @import("looped_memory.zig").familyBytes;
 pub const visionBytes = @import("cuda_bf16_bytes.zig").visionBytes;
 /// BF16 serves decisions with a joint head, chat with a tower and no head (cuda_decide.chat); text-only is refused.
 pub const decision_formats: []const []const u8 = &.{"bf16"};
@@ -78,7 +79,7 @@ pub const explains_open = true;
 /// The server's reading of the room left now; null if unreadable.
 pub const Room = @import("cuda_mtp.zig").Room;
 /// `room`, speculative mode and embedding residency size EXL3/ModelOpt loads before weights are allocated.
-pub const Options = struct { context: usize, drafts: bool, mtp_drafts: ?u32 = null, segments: usize = 1, slide: bool = false, vision: ?vision.Limits = null, kv8: bool = false, prompt_int8: bool = false, precision: ?enum { full } = null, embedding_residency: @import("cuda_host_embed.zig").Residency = .auto, embedding_residency_explicit: bool = false, rope_yarn: ?f64 = null, room: ?Room = null, drafter: ?[]const u8 = null, tp: usize = 1, rank: usize = 0, master: ?[]const u8 = null, master_port: u16 = 29551, loops: ?u32 = null };
+pub const Options = struct { context: usize, drafts: bool, mtp_drafts: ?u32 = null, segments: usize = 1, slide: bool = false, vision: ?vision.Limits = null, kv8: bool = false, prompt_int8: bool = false, precision: ?enum { full } = null, embedding_residency: @import("cuda_host_embed.zig").Residency = .auto, embedding_residency_explicit: bool = false, rope_yarn: ?f64 = null, room: ?Room = null, drafter: ?[]const u8 = null, tp: usize = 1, rank: usize = 0, master: ?[]const u8 = null, master_port: u16 = 29551, loops: ?u32 = null, variant: ?[]const u8 = null };
 /// The window --context may ask for: the config's, or the YaRN window its block or --rope-yarn makes.
 pub const contextCeiling = plan.contextCeiling;
 
@@ -194,7 +195,7 @@ pub fn openLanes(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, d
     // shared save marks are page edges and become cold-pass cuts independent of the compute chunk grid
     if (share_snaps > 0 and page_tokens == 0) return error.QwenShareNeedsPages;
     if (kv_host_mod.onHost() and share_snaps == 0) std.log.warn("TF_QWEN_KV_HOST pins the KV pages in host memory; the prompt cache would pin more beside them: set --prompt-cache-gib to bound it", .{});
-    const e = try E.Engine.init(gpa, io, ctx, dir, o.kv8, fitOf(o), o.context, o.loops);
+    const e = try E.Engine.initVariant(gpa, io, ctx, dir, o.kv8, fitOf(o), o.context, o.loops, o.variant);
     e.rollback_capable = o.slide;
     errdefer e.deinit();
     if (o.rope_yarn) |f| { // --rope-yarn over the downloaded config: its table, and the window it allows
@@ -210,8 +211,10 @@ pub fn openLanes(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, d
     }
     if (e.g.vocab != c.vocab) return error.UnsupportedQwenVocab; // draw.zig's masks are sized by the 2B's vocabulary
     if (o.slide) _ = try @import("cuda_learn_shape.zig").from(e.g);
-    // --vision: the checkpoint's tower, its weights and one call's scratch loaded beside the model's
-    const v: ?*vision.Vision = if (o.vision) |lim| try vision.Vision.open(gpa, io, ctx.d, e.stream, dir, e.g.hidden, lim) else null;
+    if (o.vision != null and e.exlr8 != null and e.exlr8.?.reader.plan.dims.text_only) return error.MissingVisionWeights;
+    const vision_dir = if (e.g.exlr8) try std.fs.path.join(gpa, &.{ dir, "dense" }) else dir;
+    defer if (e.g.exlr8) gpa.free(vision_dir);
+    const v: ?*vision.Vision = if (o.vision) |lim| try vision.Vision.openWithWeights(gpa, io, ctx.d, e.stream, dir, vision_dir, e.g.hidden, lim) else null;
     errdefer if (v) |x| x.deinit();
     const timing_on = round_timing.Trace.enabled();
     const trace = try round_timing.Trace.create(gpa, timing_on and e.g.hidden == 5120 and e.g.layers == 64 and e.g.experts == 0);
@@ -253,7 +256,6 @@ pub fn learnModel(p: *anyopaque, dir: []const u8) slide.Model {
 /// A checkpoint's facts: the dense 27B also copies from the root (a drafter raises its copy match, draft.copyMatch).
 pub const modelFacts = plan.modelFacts;
 pub const laneFacts = plan.laneFacts;
-
 fn reserve(p: *anyopaque, streams: u32) anyerror!void {
     const l: *Lanes = @ptrCast(@alignCast(p));
     try reservation.target(E.Cache, E.Part, l, streams); // with a pool: the first window, the shapes on its lanes
@@ -383,7 +385,7 @@ pub const Lanes = struct {
         break :blk v;
     };
 
-    fn backend(self: *Lanes) be.Backend {
+    pub fn backend(self: *Lanes) be.Backend {
         return @import("cuda_prefill_trace.zig").wrapBackend(Lanes, .{ .ptr = self, .round_observer = if (self.trace) |x| x.observer() else null, .first_before_draft = true, .penalties = true, .chunk_invariant = true, .vtable = if (self.readout.readout != null) &read_vtable else &text_vtable });
     }
 
@@ -534,6 +536,8 @@ pub const Lanes = struct {
                 @memcpy(o.drafts, w.tokens);
                 row += w.rows();
             }
+            // the segment's acceptance on the GPU tree round: its Results decide what conclude() commits
+            if (self.e.round) |*r| try r.accept(self.e, windows[at..][0..n], out[at..][0..n]);
             at += n;
         }
     }
@@ -582,17 +586,8 @@ pub const Lanes = struct {
         return seen;
     }
 };
-test "Qwen stepped prefill: cancel between host iterations retains only the last completed cut" {
-    try @import("cuda_prefill_test.zig").cancelled(Lanes, Lanes.backend);
-}
-test "Qwen stepped prefill: a cap (the flag's or fcfs's) cuts on the 128 grid in cold chunks; marks keep at cold cuts" {
-    try @import("cuda_prefill_test.zig").capped(Lanes, Lanes.backend);
-}
 test {
     _ = @import("cuda_admit_test.zig");
     _ = @import("cuda_mtp_budget.zig");
-}
-
-test "CUDA prefill adapter: native off vtable and first-before-absorb lifecycle" {
-    try @import("cuda_prefill_adapter_test.zig").backend(Lanes, Lanes.backend);
+    _ = @import("cuda_native_test.zig");
 }

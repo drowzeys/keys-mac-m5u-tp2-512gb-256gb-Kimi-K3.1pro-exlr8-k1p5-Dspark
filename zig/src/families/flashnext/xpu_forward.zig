@@ -45,6 +45,7 @@ pub const Runner = struct {
     ngram: ple.Ngram,
     draft_ids: []u32 = &.{},
     has_mtp: bool = false,
+    host_cache: bool = false,
     // Shared USM host staging for zero-sync DMA uploads & fast small readbacks
     host_ids: []i32 = &.{},
     host_ple: []u16 = &.{},
@@ -57,7 +58,7 @@ pub const Runner = struct {
     cur: *Seq = undefined,
     last_rows: u32 = 0,
 
-    pub fn initTp(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, max_len: usize, tp: usize, want_mtp: bool, chunk_cap_in: usize) !*Runner {
+    pub fn initTp(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, max_len: usize, tp: usize, want_mtp: bool, chunk_cap_in: usize, host_cache: bool) !*Runner {
         const chunk_cap = @min(@max(chunk_cap_in, ld.chunk_rows), ld.max_chunk_rows);
         const model = try ld.geometry.read(gpa, io, dir);
         const shp = try TpShape.forModel(model, tp);
@@ -76,6 +77,7 @@ pub const Runner = struct {
             .eos = 0,
             .comm = undefined,
             .ngram = undefined,
+            .host_cache = host_cache,
         };
 
         r.ngram = try ple.Ngram.initWithFormat(gpa, io, dir, model.fp8);
@@ -156,6 +158,7 @@ pub const Runner = struct {
 
     pub fn deinit(r: *Runner) void {
         r.syncAll() catch {};
+        for (0..r.tp) |rk| r.devs[rk].deinit();
         r.ngram.deinit();
         if (r.draft_ids.len > 0) r.gpa.free(r.draft_ids);
         for (0..r.tp) |rk| r.gpus[rk] = r.devs[rk].g;
@@ -392,15 +395,15 @@ pub const Runner = struct {
                     if (!ld.linearLayer(l)) continue;
                     const li = ld.linearIndex(l);
                     const lw = &r.weights[rk].layers[l];
-                    try d.launch(d.k.gdn_front, .{ .x = @intCast(k), .y = @intCast(r.shp.nk + r.shp.nv) }, .{
-                        rs.saved_proj[li], rs.conv[li], lw.cw.?, lw.a_log.?, lw.dt.?, a.gq, a.gk, a.gv, a.ggb, nk_i, nv_i,
-                    });
-                    try d.launch(d.k.gdn_rows, .{ .x = 16, .y = @intCast(r.shp.nv) }, .{
-                        a.gq, a.gk, a.gv, a.ggb, rs.state[li], rs.state[li], k_i, a.ys, nk_i, nv_i,
-                    });
-                    try d.launch(d.k.shift_window, .{ .x = @intCast((r.shp.gdn_conv + 255) / 256) }, .{
-                        rs.conv[li], rs.saved_proj[li], @as(i64, @intCast(r.shp.gdn_pw)), k_i, @as(i32, 3), @as(i32, @intCast(r.shp.gdn_conv)),
-                    });
+                    if (k == 1) {
+                        try d.launch(d.k.gdn_step_1_exact, .{ .x = @intCast(r.shp.nk) }, .{
+                            rs.saved_proj[li], rs.conv[li], lw.cw.?, lw.a_log.?, lw.dt.?, lw.norm.?, rs.state[li], rs.state[li], a.gout, eps, @as(i32, 1), nk_i, nv_i,
+                        });
+                    } else {
+                        try d.launch(d.k.gdn_step_mr_exact, .{ .x = @intCast(r.shp.nk) }, .{
+                            rs.saved_proj[li], rs.conv[li], lw.cw.?, lw.a_log.?, lw.dt.?, lw.norm.?, rs.state[li], rs.state[li], a.gout, eps, k_i, @as(i32, 1), nk_i, nv_i,
+                        });
+                    }
                 }
             }
             // Keep last accepted row's streams in `last_streams` as well

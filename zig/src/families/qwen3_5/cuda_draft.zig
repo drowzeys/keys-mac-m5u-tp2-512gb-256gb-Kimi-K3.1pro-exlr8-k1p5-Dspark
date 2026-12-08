@@ -44,6 +44,8 @@ pub const Draft = struct {
     w: weights.Weights,
     mod: cuda.Module,
     fns: Fns,
+    attn_kv: ?cuda.Function = null,
+    gather_vec: ?struct { taps: cuda.Function, rows: cuda.Function } = null,
     scratch: DeviceBuffer,
     selection_base: usize = 0,
     drawn: struct { sampling: ?lanes.Sampling = null, position: u64 = 0 } = .{},
@@ -120,6 +122,10 @@ pub const Draft = struct {
         d.mod = try cuda.Module.load(e.d, cuda.kernels.qwen35_draft);
         errdefer d.mod.unload();
         inline for (@typeInfo(Fns).@"struct".field_names) |name| @field(d.fns, name) = try d.mod.function("tf_q35d_" ++ name);
+        const kv_on = try platform.environment.read(bool, "TF_X_DRAFT_ATTN_KV", false);
+        if (c.kind == .dflash2 and c.heads == 4 * c.kv_heads and c.block % 4 == 0 and kv_on) d.attn_kv = try d.mod.function("tf_q35d_attn_partial_kv");
+        const gather_on = try platform.environment.read(bool, "TF_X_DRAFT_GATHER", false);
+        if ((c.n_taps * c.hidden) % 8 == 0 and gather_on) d.gather_vec = .{ .taps = try d.mod.function("tf_q35d_gather_taps_vec"), .rows = try d.mod.function("tf_q35d_gather_rows_vec") };
         d.w = try weights.load(gpa, io, e, dir, .{ .hidden = c.hidden, .intermediate = c.intermediate, .layers = c.layers, .vocab = c.vocab, .q_width = c.qWidth(), .kv_width = c.kvWidth(), .head_dim = c.head_dim, .dynamic = c.dynamic(), .rank = c.rank, .taps = c.n_taps, .dflash2 = c.kind == .dflash2 });
         errdefer d.w.deinit(gpa);
         if (c.kind == .dspine) d.spine = try spine.init(gpa, io, e, dir, c, d.mod);
@@ -195,6 +201,7 @@ pub const Draft = struct {
     /// One stream's bytes, before the drafter loads: its ring, the target's taps of `hidden` and a frame's scratch.
     pub fn streamBytesFor(c: Config, hidden: usize, tap_rows: usize) !usize {
         var d: Draft = undefined;
+        d.gather_vec = null;
         d.c = c;
         d.frame_streams = 1;
         return c.ringBytes() + tap_rows * c.n_taps * hidden * 2 + try d.layout(false);
@@ -518,6 +525,7 @@ pub const factsCopyMatch = support.factsCopyMatch;
 pub const timing = support.timing;
 
 test {
+    _ = weights;
     _ = @import("cuda_draft_support.zig");
     _ = @import("cuda_draft_head_test.zig");
     _ = frame;

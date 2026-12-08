@@ -371,6 +371,7 @@ pub const Host = struct {
         job.key = if (r.images.len > 0) images.key(arena.allocator(), r) catch r.prompt else r.prompt; // a state fits its frame alone
         if (h.cache) |*store| if (r.prompt.len + r.max_tokens + fx.MARGIN <= h.eng.r.window.capacity) {
             plan = store.beginUser(arena.allocator(), job.key, r.history_len, r.rewind_len, r.user_end, r.shared_prefixes, &.{}, null, &.{}) catch .{};
+            if (r.isWarmContinuation()) store.request_gen |= pc.Store.continuation_bit;
         };
         var vis: ?*tf.flashnext_replay.vis_prompt.VisPrompt = null;
         defer images.release(h.eng, vis);
@@ -411,6 +412,7 @@ pub const Host = struct {
             return;
         };
         if (res.reason == .cancelled and h.eng.r.tp == null) @import("flashnext_cancel.zig").keep(h.gpa, job.prefilled == null, @intCast(h.eng.m.pos), job.cached, r.prompt.len, &c, Ctx.marked);
+        if ((res.reason == .stop or res.reason == .length) and h.eng.r.tp == null) @import("flashnext_reply_keep.zig").keep(h, r, job.key, job.emitted.items, res);
         if (!job.prefill_sent) emit(job, .{ .prefilled = 0 });
         fin.reason = switch (res.reason) {
             .stop => .stop,
@@ -426,7 +428,7 @@ fn ms(ns: i96) f64 {
 }
 
 /// --learn's settings: the root, cap, free-disk floor and daily writes, and whether conversations go to disk too.
-pub const Learn = struct { root: []const u8, cap: u64, floor: u64 = 4 << 30, daily: u64 = 32 << 30, conversations: bool = false, spill: api.prompt_cache.rows.Spill = .off, slots: ?usize = null, max_age_s: u64 = 0 };
+pub const Learn = struct { root: []const u8, cap: u64, floor: u64 = 4 << 30, daily: u64 = 32 << 30, reclaim_others: bool = false, conversations: bool = false, spill: api.prompt_cache.rows.Spill = .off, slots: ?usize = null, max_age_s: u64 = 0 };
 
 const rows_image: api.prompt_cache.rows.Image = disk.image(Host);
 
@@ -487,7 +489,7 @@ pub fn openWarmed(gpa: Allocator, io: std.Io, dir: []const u8, eng: *fx.Engine, 
     if (learn) |l| if (l.conversations) {
         if (h.cache) |*store| _ = try disk.attach(gpa, store, try disk.identity(gpa, io, dir, eng), l, h.info_.context_window);
     } else {
-        h.learned = try cache_setup.learnedStates(gpa, io, dir, eng, l.root, l.cap);
+        h.learned = try cache_setup.learnedStates(gpa, io, dir, eng, l.root, l.cap, l.reclaim_others);
         if (h.cache) |*store| cache_setup.attachLearned(store, &h.learned);
     };
     errdefer if (h.learned) |*m| m.deinit();
@@ -589,5 +591,7 @@ test "a drained Flash Next host is unhealthy before another submit" {
 }
 
 test {
+    _ = images;
     _ = @import("flashnext_host_close_test.zig");
+    _ = @import("flashnext_reply_keep.zig");
 }

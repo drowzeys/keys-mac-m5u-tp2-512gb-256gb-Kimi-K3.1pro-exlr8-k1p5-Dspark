@@ -39,7 +39,7 @@ pub fn pass(e: anytype, parts: []const engine.Prompt, firsts: []u32, comptime Fo
     }
     try e.gate(null);
     var one: [1]Rank = .{.{ .w = &e.w, .st = segs[0].st, .b = &e.bp, .segs = segs[0..parts.len] }};
-    var f: Forward = .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = &one, .exchange = e.exchange(), .pieces = &e.pieces, .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .taps = if (e.drafter) |dr| dr.taps(true) else null };
+    var f: Forward = .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = &one, .exchange = e.exchange(), .pieces = &e.pieces, .split = e.settings.split, .ring = e.settings.ring, .bi = e.settings.bi, .kda_wide = e.settings.kda_wide, .taps = if (e.drafter) |dr| dr.taps(true) else null };
     try f.run(@ptrCast(ids[0..rows]));
     if (e.drafter) |dr| for (parts, segs[0..parts.len]) |p, g|
         try dr.promptSegment(e, p.slot, 0, g.rows, p.ids.len, g.row0);
@@ -54,7 +54,7 @@ pub fn pass(e: anytype, parts: []const engine.Prompt, firsts: []u32, comptime Fo
     for (parts, segs[0..parts.len]) |p, g| {
         one[0] = .{ .w = &e.w, .st = g.st, .b = &e.bp };
         // decode._absorb_rows; the head's pass writes final-norm row 0, which the hold rows above already copied
-        if (e.mtp and g.rows > 1) {
+        if (e.mtp and e.drafter == null and g.rows > 1) {
             try f.mtpMode(@ptrCast(p.ids[1..]), &.{e.bp.fnormed + g.row0 * D * 2}, false);
             try g.st.setMtpLen(e.stream, g.st.mtp_len + g.rows - 1);
         }

@@ -57,6 +57,18 @@ pub const Geometry = struct {
 };
 
 /// Gemma 4 31B (model_type gemma4).
+pub fn fusedRows(available: bool, opt_in: bool, rows: usize) bool {
+    return available and (rows == 1 or (opt_in and rows >= 2 and rows <= 16));
+}
+
+test "Metal MLP fusion requires opt-in for 2 through 16 rows" {
+    for (0..18) |rows| {
+        try std.testing.expectEqual(rows == 1, fusedRows(true, false, rows));
+        try std.testing.expectEqual(rows >= 1 and rows <= 16, fusedRows(true, true, rows));
+        try std.testing.expect(!fusedRows(false, true, rows));
+    }
+}
+
 pub const dense31b: Geometry = .{ .name = "31B", .hidden = 5376, .layers = 60, .intermediate = 21504, .query_heads = 32, .sliding_kv_heads = 16, .global_kv_heads = 4 };
 /// Gemma 4 12B's text model (model_type gemma4_unified, text_config gemma4_unified_text).
 pub const unified12b: Geometry = .{ .name = "12B", .hidden = 3840, .layers = 48, .intermediate = 15360, .query_heads = 16, .sliding_kv_heads = 8, .global_kv_heads = 1 };
@@ -129,12 +141,9 @@ pub fn headDim(index: usize) usize {
 
 /// RoPE inverse frequencies for a layer kind, as float32 [dim / 2]: zero for pairs proportional RoPE leaves alone.
 pub fn inverseFrequencies(is_global: bool, out: []f32) void {
-    const dim: f64 = if (is_global) global_dim else sliding_dim;
+    const dim: usize = if (is_global) global_dim else sliding_dim;
     const theta = if (is_global) global_theta else sliding_theta;
-    for (out, 0..) |*f, i| {
-        const rotated = !is_global or i < global_rotated;
-        f.* = if (rotated) @floatCast(1.0 / std.math.pow(f64, theta, 2.0 * @as(f64, @floatFromInt(i)) / dim)) else 0.0;
-    }
+    @import("rope_freq").selected(theta, dim, if (is_global) global_rotated else out.len, .reciprocal_f64, @import("sys").environment.canonicalRope(), out);
 }
 
 fn object(v: std.json.Value) Error!std.json.ObjectMap {
@@ -527,4 +536,8 @@ test "layer kinds, head dims and the proportional RoPE table" {
     var s: [sliding_dim / 2]f32 = undefined;
     inverseFrequencies(false, &s);
     try std.testing.expect(s[127] > 0 and s[127] < s[1]);
+}
+
+pub fn parseExlr8(a: std.mem.Allocator, bytes: []const u8) !Config {
+    return @import("exlr8_config.zig").parse(@This(), a, bytes);
 }

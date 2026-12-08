@@ -19,12 +19,28 @@ fn imageOf(name: []const u8) ?rig_.Image {
     if (std.mem.eql(u8, name, "contract_gate_controls")) return .gate;
     if (std.mem.eql(u8, name, "contract_controls")) return .controls;
     if (std.mem.eql(u8, name, "flashnext_fp8")) return .flashnext_fp8;
+    if (std.mem.eql(u8, name, "inkling2_attention")) return .inkling2;
+    if (std.mem.eql(u8, name, "contract_inkling2_upstream")) return .inkling2_upstream;
+    if (std.mem.eql(u8, name, "contract_inkling2_controls")) return .inkling2_controls;
+    if (std.mem.eql(u8, name, "contract_probe")) return .builtins;
+    if (std.mem.eql(u8, name, "contract_inkling2_prep_rsqrt")) return .prep_rsqrt;
+    if (std.mem.eql(u8, name, "contract_inkling2_prep_sqrt")) return .prep_sqrt;
     return null;
 }
 
 /// The arguments the launcher sets for a symbol, as the source's parameter list holds them.
-fn argsOf(symbol: []const u8) u32 {
+fn argsOf(image: rig_.Image, symbol: []const u8) u32 {
+    const frozen = image == .inkling2_upstream;
     const table = [_]struct { []const u8, u32 }{
+        .{ "ink2_prep", 20 },
+        .{ "ink2_rel_table", 3 },
+        .{ "ink2_attn", if (frozen) 17 else 14 }, // the baseline's carries sink, gate and out
+        .{ "ink2_attn_pq", if (frozen) 18 else 15 },
+        .{ "ink2_merge", 10 },
+        .{ "tf_ctl_ink2_attn_ptrunc", 14 },
+        .{ "tf_ctl_ink2_attn_kblock", 14 },
+        .{ "probe_log", 3 },
+        .{ "probe_rsqrt", 3 },
         .{ "add_rmsnorm", 14 },
         .{ "add_rmsnorm_dec", 14 },
         .{ "gated_norm", 12 },
@@ -45,6 +61,10 @@ fn argsOf(symbol: []const u8) u32 {
         .{ "attn_decode", 13 },
         .{ "tf_ctl_attn_exp_lanes", 13 },
         .{ "attn_merge", 8 },
+        .{ "attn_pref", 12 },
+        .{ "attn_pref8", 13 },
+        .{ "attn_tail", 14 },
+        .{ "attn_merge2", 13 },
         .{ "tf_ctl_attn_drop_slice", 8 },
         .{ "tf_ctl_attn_merge_unguarded", 8 },
         .{ "fn_moe_up_1", 10 },
@@ -106,7 +126,8 @@ pub fn live(a: std.mem.Allocator, dev: *rig_.Dev) !usize {
         var k = try dev.probe(img, sym);
         defer k.deinit();
         const kp = try dev.properties(k);
-        const u = rec.usage[0];
+        // a pending receipt: the declaration stands for the record, and the line below reports the compile's spill
+        const u = if (rec.later_pending) limits.XpuUsage{ .threads = rec.launch.threads, .slm = rec.launch.slm, .sub_group = rec.launch.sub_group, .grf = rec.launch.grf, .spill = kp.spillMemSize } else rec.usage[0];
         const loaded = limits.Loaded{
             .threads = if (kp.requiredGroupSize[0] == 0) u.threads else kp.requiredGroupSize,
             .sub_group = if (kp.requiredSubgroupSize == 0) u.sub_group else kp.requiredSubgroupSize,
@@ -115,7 +136,7 @@ pub fn live(a: std.mem.Allocator, dev: *rig_.Dev) !usize {
             .spill = kp.spillMemSize,
             .args = kp.numKernelArgs,
         };
-        const problems = try limits.liveKernel(rec.launch, u, loaded, argsOf(rec.launch.symbol), t, &out, a);
+        const problems = try limits.liveKernel(rec.launch, u, loaded, argsOf(img, rec.launch.symbol), t, &out, a);
         const fits = try limits.fits(rec.launch, t, &out, a);
         if (control and (problems != 0 or fits == 0)) n += 1;
         if (!control) n += problems + fits;

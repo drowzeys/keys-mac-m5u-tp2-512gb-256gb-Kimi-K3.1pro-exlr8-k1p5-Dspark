@@ -3,6 +3,7 @@ const std = @import("std");
 const mtl = @import("metal");
 const api = @import("engine_api");
 const lanes = @import("lanes");
+const cache_room = api.cache_room;
 const Model = @import("../families/inkling2/metal/model.zig").Model;
 const st = @import("../families/inkling2/metal/state.zig");
 const backend = @import("../families/inkling2/metal/backend.zig");
@@ -32,7 +33,7 @@ const AttachedDrafter = union(enum) {
     }
     fn fixedBytes(a: AttachedDrafter) u64 {
         return switch (a) {
-            .dspark => |d| d.fixedBytes() + dspark.Drafter.scoreBytes(0),
+            .dspark => |d| d.fixedBytes() + dspark.Drafter.scoreBytes(0, d.units.held()),
             .dflash2 => |d| d.fixedBytes(),
         };
     }
@@ -50,13 +51,13 @@ const AttachedDrafter = union(enum) {
     }
     fn sharedToken(a: AttachedDrafter) u64 {
         return switch (a) {
-            .dspark => dspark.Drafter.scoreBytes(1) - dspark.Drafter.scoreBytes(0),
+            .dspark => |d| dspark.Drafter.scoreBytes(1, d.units.held()) - dspark.Drafter.scoreBytes(0, d.units.held()),
             .dflash2 => 0,
         };
     }
     fn reservedBytes(a: AttachedDrafter, streams: u64, window: usize) u64 {
         return switch (a) {
-            .dspark => streams * dspark.Drafter.streamBytes(window) + dspark.Drafter.scoreBytes(window) - dspark.Drafter.scoreBytes(0),
+            .dspark => |d| streams * dspark.Drafter.streamBytes(window) + dspark.Drafter.scoreBytes(window, d.units.held()) - dspark.Drafter.scoreBytes(0, d.units.held()),
             .dflash2 => streams * dflash2.streamBytes(),
         };
     }
@@ -205,7 +206,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     if (drafter) |d| {
         switch (d) {
             .dspark => |ds| {
-                const base_resident = model.residentBytes() + scratch + image_bytes + ds.fixedBytes() + dspark.Drafter.scoreBytes(0);
+                const base_resident = model.residentBytes() + scratch + image_bytes + ds.fixedBytes() + dspark.Drafter.scoreBytes(0, ds.units.held());
                 const base_budget = cacheBudget(ram, model.device.maxWorkingSet(), load_limit_text, base_resident) catch {
                     if (tower) |t| t.deinit();
                     d.deinit();
@@ -237,7 +238,11 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
         problem.* = why;
         return null;
     }
-    const demand = admit.demandAt(resident, @intCast(window), drafter != null);
+    const units = if (drafter) |d| switch (d) {
+        .dspark => |ds| ds.units.held(),
+        .dflash2 => false,
+    } else false;
+    const demand = admit.demandAt(resident, @intCast(window), drafter != null, units);
     std.log.info("inkling2_loop: {d:.1} GiB for stream and prompt state, context up to {d} tokens; {d} streams ask {d:.2} GiB ({d:.2} GiB weights, dense layers and scratch, {d} x {d:.2} GiB a stream, {d:.2} GiB shared)", .{ inGib(budget), window, streams, inGib(demand.of(streams)), inGib(demand.fixed), streams, inGib(demand.stream), inGib(demand.shared) });
     const h = try gpa.create(Host);
     errdefer gpa.destroy(h);
@@ -274,17 +279,17 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     h.clock = .{ .io = io };
     h.core = lanes.Engine.init(gpa, &h.config, if (h.drafted) |*d| d.backend() else h.metal.backend(), h.clock.clock());
     errdefer h.core.deinit();
-    h.host = api.LaneHost.init(gpa, io, &h.core, .{ .lanes = o.lanes, .context_window = @intCast(window), .prefill_step = st.prompt_rows, .decode_share = o.decode_share, .structures = true, .logprobs = true, .draft_sources = .{ .drafter = if (drafter) |d| .{ .kind = d.kind(), .name = o.drafter_name orelse drafter_dir.? } else null } });
+    h.host = api.LaneHost.init(gpa, io, &h.core, .{ .lanes = o.lanes, .context_window = @intCast(window), .prefill_step = h.metal.prefill_rows, .decode_share = o.decode_share, .structures = true, .logprobs = true, .draft_sources = .{ .drafter = if (drafter) |d| .{ .kind = d.kind(), .name = o.drafter_name orelse drafter_dir.? } else null } });
     if (o.vision) |v| h.host.info_.vision = .{ .ctx = h, .prepare = Host.prepare, .image_token = model.config.image_token, .markers = &h.markers, .part_type = "image", .image_tokens = v.image_tokens, .max_images = v.max_images, .explain = vision.problem };
     h.cache = null;
     h.cache_cap = promptCacheCap(o.prompt_cache_gib, budget);
     if (h.cache_cap > 0) {
         const M = backend.Metal;
-        const rules: api.prompt_cache.Rules = .{ .lookahead = 0, .planned = true, .grid = st.prompt_rows, .min_prompt = 0 };
+        const rules: api.prompt_cache.Rules = .{ .lookahead = 0, .planned = true, .grid = h.metal.prefill_rows, .min_prompt = 0 };
         h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = h.metal, .vtable = &.{ .bytes = M.snapBytes, .save = M.snapSave, .restore = M.snapRestore, .drop = M.snapDrop } }, rules, @min(h.cache_cap, budget - reserved));
         h.host.cache = &h.cache.?;
         h.host.info_.prompt_cache = true;
-        h.metal.room = .{ .ctx = h, .fit = fitCache };
+        h.metal.room = .{ .ctx = h, .fit = cache_room.fit(Host) };
     }
     errdefer if (h.cache) |*store| store.deinit();
     h.host.keepalive_target = .{ .ctx = &h.warm, .tick = mtl.keepalive.Target.tick };
@@ -328,19 +333,6 @@ fn longest(bytes: u64, most: u32, streams: u64, draft_fixed: u64, draft_token: u
 
 fn promptCacheCap(prompt_cache_gib: ?f64, budget: u64) u64 {
     return if (prompt_cache_gib) |g| @intFromFloat(g * (1 << 30)) else budget;
-}
-
-fn fitCache(ctx: *anyopaque, bytes: u64, restoring: ?*anyopaque, prompt: []const u32) void {
-    const h: *Host = @ptrCast(@alignCast(ctx));
-    const store = if (h.cache) |*owned| owned else return;
-    store.budget = @min(h.cache_cap, bytes);
-    const Left = struct {
-        s: *const api.prompt_cache.Store,
-        pub fn fits(l: @This()) bool {
-            return l.s.held <= l.s.budget;
-        }
-    };
-    _ = store.giveBack(restoring, prompt, Left{ .s = store });
 }
 
 test "Inkling native admission keeps DSpark opt-in and refuses learned modes" {
@@ -472,8 +464,12 @@ test "Inkling native longest context accounts target, streams and shared draft s
         try std.testing.expect(bound - dspark.Drafter.streamBytes(n) <= dspark.Drafter.ring_slack * token);
     }
     // 36 GiB of state hold the model's whole window for eight drafted streams.
-    const shared = dspark.Drafter.scoreBytes(1) - dspark.Drafter.scoreBytes(0);
+    const shared = dspark.Drafter.scoreBytes(1, true) - dspark.Drafter.scoreBytes(0, true);
     try std.testing.expectEqual(@as(usize, 262144), longest(36 << 30, 262144, 8, fixed, token, shared));
+    // Without the tensor units' store the drafter shares nothing, as on main, so a budget's longest context is main's.
+    const bare = dspark.Drafter.scoreBytes(1, false) - dspark.Drafter.scoreBytes(0, false);
+    try std.testing.expectEqual(@as(u64, 0), bare);
+    try std.testing.expectEqual(longest(20 << 30, 262144, 8, fixed, token, 0), longest(20 << 30, 262144, 8, fixed, token, bare));
 }
 
 test "Inkling native DFlash2 reservation, prompt_cache_gib bounds, and fitCache eviction" {
@@ -524,7 +520,7 @@ test "Inkling native DFlash2 reservation, prompt_cache_gib bounds, and fitCache 
     try std.testing.expectEqual(snap_128 + snap_256, host.cache.?.held);
 
     // Tightening available budget triggers fitCache eviction and calls snapDrop cleanly.
-    fitCache(&host, snap_256, null, &.{});
+    cache_room.fit(Host)(&host, snap_256, null, &.{});
     try std.testing.expectEqual(@as(usize, 1), mock.dropped);
     try std.testing.expect(host.cache.?.held <= snap_256);
 }

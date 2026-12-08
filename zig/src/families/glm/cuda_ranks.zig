@@ -16,6 +16,7 @@ pub const Settings = struct {
     tiled: bool = true, // TF_GLM_MM: 1 (the bf16 linears on glm_mm, tiled at load) or 0
     split: bool = true, // TF_GLM_PREFILL_REDUCE: split (each rank glues its own rows), ring or gather
     ring: bool = false, // TF_GLM_PREFILL_REDUCE=ring: split, its exchanges passed along the ring (cuda_relay)
+    bi: bool = false, // TF_GLM_PREFILL_REDUCE=bi: split, the partials relayed along both ring directions (the fold is ring's)
     kda_wide: bool = true, // TF_GLM_KDA_DECODE_WIDE: 1 (decode windows on KDA's three-kernel chain) or 0
     kda_pad: bool = false, // TF_GLM_KDA_PAD: 1 (an uneven fused KDA input, padded at load, tiled for glm_mm) or 0
     pieces: u32 = 3, // TF_GLM_OVERLAP_PIECES: a prompt chunk's exchanges in this many row pieces (1: whole); unset, 8 under solo on the wire.
@@ -32,6 +33,7 @@ pub const Settings = struct {
     roce_wide: bool = false, // TF_ROCE=1: at three ranks or more the RoCE gather and the drafter MLP split (two ranks: always)
     kv_host: u8 = 0, // TF_GLM_KV_HOST=1: KV pages in host memory (1); with TF_GLM_KV_HOST_SHARED=1, one copy a host (2)
     kv_host_gib: f64 = 0, // TF_GLM_KV_HOST_GIB: the host pages' GiB (0: one full window)
+    kv_split: bool = false, // TF_GLM_KV_SPLIT: each stream's pages from one owner rank's class (`open` checks it)
     l2pf: l2pf.Options = .{}, // TF_GLM_L2PF and its knobs: a decode window's next weights read into L2 beside it
     kv_live_half: bool = false, // TF_GLM_KV_LIVE_HALF=1: a keep carries the live KDA half alone (cuda_snapshot_layout.zig)
     graphs: bool = false, // TF_GLM_GRAPHS: 1 (verify windows as CUDA graphs, cuda_window_graph) or 0
@@ -86,8 +88,12 @@ pub const Settings = struct {
             if (std.mem.eql(u8, v, "split")) s.split = true else if (std.mem.eql(u8, v, "ring")) {
                 s.split = true;
                 s.ring = true;
+            } else if (std.mem.eql(u8, v, "bi")) {
+                s.split = true;
+                s.ring = true;
+                s.bi = true;
             } else if (std.mem.eql(u8, v, "gather")) s.split = false else {
-                problem.* = "TF_GLM_PREFILL_REDUCE: split, ring or gather";
+                problem.* = "TF_GLM_PREFILL_REDUCE: split, ring, bi or gather";
                 return error.BadSetting;
             }
         }
@@ -206,6 +212,12 @@ pub const Settings = struct {
                 return error.BadSetting;
             }
         }
+        if (get("TF_GLM_KV_SPLIT")) |v| {
+            if (std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "on")) s.kv_split = true else if (!std.mem.eql(u8, v, "0") and !std.mem.eql(u8, v, "off")) {
+                problem.* = "TF_GLM_KV_SPLIT: 0, off, 1 or on";
+                return error.BadSetting;
+            }
+        }
         // refused here, before the weights load: the wire's bootstrap meets at rank 0, its kernel comes from the image
         if (s.roce_multi and (get("TF_TP_MASTER") == null or get("TF_TP_KERNEL_IMAGE") == null)) {
             problem.* = "TF_GLM_ROCE_MULTI=1 requires TF_TP_MASTER and TF_TP_KERNEL_IMAGE";
@@ -246,14 +258,15 @@ pub fn toolPieces(s: *Settings, comptime get: *const fn ([:0]const u8) ?[]const 
 
 /// What every rank must agree on, as bytes the communicator carries.
 pub const Fingerprint = extern struct {
-    layout: u32 = 24, // this struct's version (23, plus keep_seqs)
+    layout: u32 = 25, // this struct's version (24, plus TF_GLM_KV_SPLIT)
     world: u32,
     rank: u32,
     kv8: u32 = 0,
     pages: u32 = 0, // TF_KV_PAGES: the engine's own sequence is made on pages at init, so every rank pages alike
+    kv_split: u32 = 0, // TF_GLM_KV_SPLIT: rank 0 books owner classes and every rank checks the ids it sends
     prompt_fixed_k: u32,
     tiled: u32,
-    split: u32, // TF_GLM_PREFILL_REDUCE: 0 gather, 1 split, 2 ring
+    split: u32, // TF_GLM_PREFILL_REDUCE: 0 gather, 1 split, 2 ring, 4 bi
     kda_wide: u32,
     kda_pad: u32 = 0, // TF_GLM_KDA_PAD: every rank's KDA input rows carry one width
     kv_live_half: u32 = 0, // TF_GLM_KV_LIVE_HALF: every rank keeps the live KDA half alone (1) or the head whole (0)
@@ -292,6 +305,7 @@ pub const Fingerprint = extern struct {
         keep_seqs,
         kv8,
         pages,
+        kv_split,
         prompt_fixed_k,
         tiled,
         split,
@@ -339,11 +353,12 @@ pub const Fingerprint = extern struct {
         const f: Fingerprint = .{
             .kv8 = @intFromBool(s.kv8),
             .pages = @intFromBool(s.pages),
+            .kv_split = @intFromBool(s.kv_split),
             .world = @intCast(world),
             .rank = @intCast(rank),
             .prompt_fixed_k = @intFromBool(s.prompt_fixed_k),
             .tiled = @intFromBool(s.tiled),
-            .split = if (!s.split) 0 else if (s.ring) 2 else 1,
+            .split = if (!s.split) 0 else if (s.bi) 4 else if (s.ring) 2 else 1,
             .kda_wide = @intFromBool(s.kda_wide),
             .kda_pad = @intFromBool(s.kda_pad),
             .kv_live_half = @intFromBool(s.kv_live_half),
@@ -384,6 +399,7 @@ pub fn mismatch(all: []const Fingerprint) ?Mismatch {
         const fields = .{
             "kv8",
             "pages",
+            "kv_split",
             "prompt_fixed_k",
             "world",
             "tiled",
@@ -479,6 +495,10 @@ pub fn agree(
 
 /// Before loading: direct split reaches every rank, so each pair is probed; the ring only passes rows to neighbours.
 pub fn probeStart(d: *const cuda.Driver, lib: *const cuda.nccl.Library, comm: cuda.nccl.Comm, stream: cuda.Stream, s: Settings, rank: usize, world: usize) !void {
+    if (s.bi and world != 4) {
+        std.debug.print("REFUSE TF_GLM_PREFILL_REDUCE=bi: rank {d} is one of {d} ranks; the two-direction relay is written for a switchless ring of four (use ring)\n", .{ rank, world });
+        return error.BiNeedsFourRanks;
+    }
     if (s.split and !s.ring) try probeSplit(d, lib, comm, stream, rank, world);
 }
 
@@ -515,6 +535,7 @@ fn explain(f: Fingerprint.Field) []const u8 {
         .keep_seqs => "TF_GLM_KEEP_SEQS",
         .kv8 => "--kv-cache fp8",
         .pages => "TF_KV_PAGES (unset or auto pages from two ranks)",
+        .kv_split => "TF_GLM_KV_SPLIT",
         .prompt_fixed_k => "TF_GLM_PROMPT_K",
         .tiled => "TF_GLM_MM",
         .split => "TF_GLM_PREFILL_REDUCE",
@@ -564,4 +585,5 @@ pub fn artifact(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) ![32]u8 {
 }
 test {
     _ = @import("cuda_rank_settings_test.zig");
+    _ = @import("cuda_ranks_split_test.zig"); // TF_GLM_KV_SPLIT's reading and agreement
 }

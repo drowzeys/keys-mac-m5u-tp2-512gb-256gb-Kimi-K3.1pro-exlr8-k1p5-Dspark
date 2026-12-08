@@ -10,7 +10,10 @@ const attention = @import("cuda_attention.zig");
 const hooks = @import("cuda_learn_hooks.zig");
 const geometry = @import("cuda_geometry.zig");
 const modelopt = @import("cuda_modelopt.zig");
+const merge_wide = @import("cuda_merge_wide.zig");
+const mlp_seg = @import("cuda_mlp_seg.zig");
 const explain = @import("cuda_explain.zig");
+const lever7 = @import("cuda_lever7.zig");
 const head_dim = geometry.head_dim;
 const max_chunks = 64;
 /// Prompt experts keep the shipped arithmetic boundary, independently of verification capacity.
@@ -78,7 +81,7 @@ pub fn body(e: *E.Engine, shape: anytype) !void {
     if (prompt and e.int8.on) @import("cuda_prompt_int8.zig").chunkStart(e);
     if (g.embeds) try e.embed(t_ids, e.h, total, t_params); // a later stage's h and r came over the ring
     // the producers of the out, o and down inputs write their group sums; a prompt GEMM past 16 rows needs none
-    const sums: u64 = if (prompt and total > 16) 0 else e.xs;
+    const sums = lever7.groupSums(e, prompt, total);
     // an image chunk's rows take the tower's features, and rotate at their staged t, h, w positions
     const mpos: u64 = if (e.features != 0) e.tables.ptr + mpos_at else 0;
     if (e.features != 0) try e.run(e.fns.splice, .{ total, 1, 1 }, .{ 256, 1, 1 }, .{ e.h, e.features, e.tables.ptr + src_at, @as(c_int, @intCast(g.hidden)), t_params });
@@ -155,7 +158,9 @@ pub fn body(e: *E.Engine, shape: anytype) !void {
                         if (!rows_only) try shared(e, if (shape.paged) e.fns.attn_partial else e.fns.attn_partial_whole, sig.attn_partial, .{ total, max_chunks, g.kv_heads }, 128, args);
                         try shared(e, if (shape.join) e.fns.attn_rows_join else if (shape.paged) e.fns.attn_rows else e.fns.attn_rows_whole, sig.attn_rows, .{ groups, max_chunks, g.kv_heads }, 256, bf16_rows_args);
                     }
-                    try launch(e, e.fns.attn_merge, sig.attn_merge, .{ g.q_heads, total, 1 }, .{ 32, 1, 1 }, .{ geo, e.pm, e.pl, e.po, t_segs, t_rows, t_anc, t_params, e.y });
+                    const wide = merge_wide.on();
+                    const merge_fn = merge_wide.kernel(wide, e.fns.attn_merge, e.fns.attn_merge_wide);
+                    try launch(e, merge_fn, sig.attn_merge, .{ g.q_heads, total, 1 }, .{ merge_wide.threads(wide), 1, 1 }, .{ geo, e.pm, e.pl, e.po, t_segs, t_rows, t_anc, t_params, e.y });
                 }
                 // the tail's rows from their own pointers, so no device row count (0: the launch's rows are real)
                 const gp: u64 = if (tail) 0 else t_params;
@@ -185,7 +190,7 @@ pub fn body(e: *E.Engine, shape: anytype) !void {
                 const paired = e.learning == null and sums == 0 and try modelopt.swiglu(e, m.gate, m.up, x0, e.act, rows, prompt, rp);
                 if (paired) {} else if (m.gate == .x3) {
                     try e.projMany(&.{ m.gate, m.up }, x0, &.{ e.gate, e.up }, rows, prompt); // one EXL3 group launch
-                } else if (e.affine.pdl and !prompt and e.learning == null and m.gate == .a4 and m.up == .a4) {
+                } else if (!prompt and e.learning == null and m.gate == .a4 and m.up == .a4 and mlp_seg.takes(mlp_seg.on(), e.affine.pdl, e.affine.split != null, total)) {
                     try e.projMany(&.{ m.gate, m.up }, e.x, &.{ e.gate, e.up }, total, false);
                 } else if (try @import("cuda_group_proj.zig").run(e, &.{ m.gate, m.up }, x0, &.{ e.gate, e.up }, rows, prompt)) {} else {
                     try e.projAgain(m.gate, x0, e.gate, rows, prompt);

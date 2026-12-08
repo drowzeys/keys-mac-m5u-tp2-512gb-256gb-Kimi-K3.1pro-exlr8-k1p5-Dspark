@@ -107,6 +107,17 @@ test "stable profile: the GLM host KV tier registers as an exact-one switch a fa
     }
 }
 
+test "stable profile: GLM's KV split registers as an identical switch, 1 or on, off unless set" {
+    const e = p.entry(.TF_GLM_KV_SPLIT);
+    try t.expectEqual(p.Class.identical, e.class);
+    try t.expect(e.applies("glm5_next", "cuda") and !e.applies("deepseek_v41", "cuda") and !e.applies("glm5_next", "metal"));
+    try t.expectEqualStrings("#2415", e.evidence);
+    try t.expect(p.resolve(.stable, .TF_GLM_KV_SPLIT, null) == null);
+    for ([_][]const u8{ "1", "on" }) |raw| try t.expect(e.differs(raw));
+    for ([_][]const u8{ "0", "off", "", "true", " 1 " }) |raw| try t.expect(!e.differs(raw));
+    try t.expectEqual(p.Switch.TF_GLM_KV_SPLIT, p.registered("TF_GLM_KV_SPLIT").?);
+}
+
 test "stable profile: GLM's raw prompt tail registers as an exact-one switch, off unless set" {
     const e = p.entry(.TF_GLM_PROMPT_TAIL);
     try t.expectEqual(p.Class.identical, e.class);
@@ -129,6 +140,16 @@ test "stable profile: the keep-others rule registers as an identical exact-one C
     try t.expect(e.differs("1"));
     for ([_][]const u8{ "0", "", "true", " 1 " }) |raw| try t.expect(!e.differs(raw));
     try t.expectEqual(p.Switch.TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS, p.registered("TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS").?);
+}
+
+test "stable profile: LFM3 parallel repair is an identical exact-one Metal opt-in" {
+    const e = p.entry(.TF_LFM3_PARALLEL_REPAIR);
+    try t.expectEqual(p.Class.identical, e.class);
+    try t.expectEqual(p.Syntax.one, e.syntax);
+    try t.expect(e.applies("lfm3", "metal") and !e.applies("lfm3", "cuda"));
+    try t.expect(p.resolve(.stable, .TF_LFM3_PARALLEL_REPAIR, null) == null);
+    try t.expect(e.differs("1"));
+    for ([_][]const u8{ "0", "", "true", " 1 " }) |raw| try t.expect(!e.differs(raw));
 }
 
 test "stable profile: a runtime name lookup covers the registry and leaves every other name to libc" {

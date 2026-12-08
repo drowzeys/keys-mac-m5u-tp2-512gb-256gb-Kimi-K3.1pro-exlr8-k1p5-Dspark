@@ -5,7 +5,17 @@ pub fn steps(b: *std.Build) void {
     const metal = b.createModule(.{ .root_source_file = b.path("zig/src/metal/metal.zig"), .target = b.graph.host, .link_libc = true });
     if (b.graph.host.result.os.tag == .macos) metal.linkSystemLibrary("objc", .{});
     const run = b.addRunArtifact(b.addTest(.{ .root_module = metal, .filters = &.{ "residency", "a set is built", "buffers made later", "a join whose", "an operator load ceiling" } }));
-    b.step("test-metal-residency-host", "Unique residency allocations, limits, flags and lifetimes without devices").dependOn(&run.step);
+    const first_touch_mod = b.createModule(.{ .root_source_file = b.path("zig/src/metal/first_touch_test.zig"), .target = b.graph.host, .link_libc = true });
+    if (b.graph.host.result.os.tag == .macos) first_touch_mod.linkSystemLibrary("objc", .{});
+    const first_touch_run = b.addRunArtifact(b.addTest(.{ .root_module = first_touch_mod, .filters = &.{"first touch:"} }));
+    b.step("test-metal-first-touch-host", "Host-fenced first-touch weight residency without devices").dependOn(&first_touch_run.step);
+    const epoch_mod = b.createModule(.{ .root_source_file = b.path("zig/src/metal/queue_epoch_test.zig"), .target = b.graph.host, .link_libc = true });
+    const epoch_run = b.addRunArtifact(b.addTest(.{ .root_module = epoch_mod, .filters = &.{"queue epoch:"} }));
+    b.step("test-metal-queue-epoch-host", "Metal faulted command-queue epoch recovery and circuit breaker without devices").dependOn(&epoch_run.step);
+    const residency = b.step("test-metal-residency-host", "Unique residency allocations, limits, flags and lifetimes without devices");
+    residency.dependOn(&run.step);
+    residency.dependOn(&first_touch_run.step);
+    residency.dependOn(&epoch_run.step);
     const timeline_module = b.createModule(.{ .root_source_file = b.path("zig/src/metal/metal4_timeline.zig"), .target = b.graph.host, .link_libc = true });
     const timeline = b.addRunArtifact(b.addTest(.{ .root_module = timeline_module, .filters = &.{ "timeline stage records:", "timeline rounds:", "timeline init:", "timeline kernels:", "timeline labels:" } }));
     b.step("test-metal-timeline-host", "Metal 4 timeline allocation failure boundaries without a device").dependOn(&timeline.step);
@@ -48,6 +58,7 @@ pub fn compileHost(b: *std.Build, metal: *std.Build.Module, engine: *std.Build.M
     host.addImport("kimi_k3", @import("metal_targets.zig").kimiModule(b, b.graph.host, .Debug, metal, engine, lanes));
     host.addImport("kimi_metallib", bytes);
     b.step("test-metal-formats-host", "Actual Metal format offers with inert images and no device").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host, .filters = &.{"Metal capabilities:"} })).step);
+    b.step("test-flashnext-vision-host", "Flash Next Metal pre-load vision refusals and image builder host contracts without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host, .filters = &.{ "openFlashNext refuses", "flashnext_images " } })).step);
     const root = b.createModule(.{ .root_source_file = b.path("zig/residency_native_compile.zig"), .target = b.graph.host, .link_libc = true, .imports = &.{.{ .name = "host", .module = host }} });
     const object = b.addObject(.{ .name = "metal-residency-native", .root_module = root });
     _ = object.getEmittedBin();

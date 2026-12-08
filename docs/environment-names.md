@@ -38,6 +38,7 @@ archives), so every host sees the same three release servers. It configures a se
 
 | Scope | Meaning |
 | --- | --- |
+| `TF_CUDA_HOST_WFE` | release, tool, test | other |
 | `TF_CUDA_PREFILL_TRACE` | release, tool, test | logs |
 | `release` | A `tensorfold-native` server the `dist` archives ship: macOS arm64 and both Linux CUDA builds. |
 | `tool` | Another executable: the `tf-*` developer programs and runners, and any server no archive ships. |
@@ -63,6 +64,19 @@ on one host only, so `--write` keeps the `tool` and `test` scopes a row already 
 
 Every row was tagged by reading its reads and what the value then does. A line that only refuses a malformed value, or
 reports the setting's own value, does not count as logging.
+
+## Settings that can change tokens
+
+A tag says what a setting writes, logs or loads. It does not say whether replies keep their bytes. Each setting here
+is off by default, and unset it leaves the default path and its tokens as they are. Set, its output is not qualified to
+equal the default path's, so replies and tokens can change. [Environment validation](environment.md) has each row.
+
+- `TF_ANE_COLUMNS` (a non-zero count): Qwen3.8-27B and Flash Next on Metal run that many prompt columns on the Neural
+  Engine in fp16. On Flash Next these are whole 64-column groups of the prompt shared expert's gate and up columns.
+  The load line reports `exact_output_qualified=false`.
+- `TF_QWEN4_EXPERT_BLOCKS` (`1`): Qwen4 TFP6 packs on Metal before M5 run the routed and shared experts by column
+  block, with each 128-column block of activations quantized to int8 first; the default kernels there keep fp32
+  activations. `TF_QWEN4_EXPERT_BLOCKS_CHECK=1` logs how many 16-bit words differ and refuses nothing.
 
 ## Variables
 
@@ -113,6 +127,7 @@ reports the setting's own value, does not count as logging.
 | `FZ_ROUND_TIMES` | release, tool, test | logs |
 | `FZ_SETTLE_SYNC` | release, tool, test | other |
 | `FZ_SKIP` | release, tool, test | other |
+| `FZ_TFQ3_SERIAL_ROUTE` | release, tool, test | other |
 | `FZ_TREE` | release, tool, test | other |
 | `FZ_VERIFY_OVERLAP` | release, tool, test | other |
 | `GEMMA_DRAFT_BF16` | release, tool, test | other |
@@ -219,6 +234,7 @@ reports the setting's own value, does not count as logging.
 | `TENSORFOLD_KOLIBRI_GRAPHS` | release, tool, test | other |
 | `TENSORFOLD_KOLIBRI_KV_PAGES` | release, tool, test | other |
 | `TENSORFOLD_LAUNCH_URL` | release, tool, test | other |
+| `TENSORFOLD_LEARN_RECLAIM_OTHERS` | release, tool, test | learns |
 | `TENSORFOLD_LFM2_KV_PAGES` | release, tool, test | other |
 | `TENSORFOLD_LFM3_KV_PAGES` | release, tool, test | other |
 | `TENSORFOLD_LIBPDFIUM` | release, tool, test | loads |
@@ -231,7 +247,7 @@ reports the setting's own value, does not count as logging.
 | `TENSORFOLD_NO_LIVE` | release, tool, test | other |
 | `TENSORFOLD_P2P_DIAGNOSTICS` | release, tool, test | logs |
 | `TENSORFOLD_P2P_PROBE` | release, tool, test | logs |
-| `TENSORFOLD_PARALLEL` | release, tool | other |
+| `TENSORFOLD_PARALLEL` | release, tool, test | other |
 | `TENSORFOLD_PHASE_METRICS` | release, tool, test | other |
 | `TENSORFOLD_PREFILL_BUDGET` | release, tool, test | other |
 | `TENSORFOLD_PREFILL_ORDER` | release, tool, test | other |
@@ -267,6 +283,7 @@ reports the setting's own value, does not count as logging.
 | `TF_ATTENTION_PV_FP32` | release, tool, test | other |
 | `TF_CACHE_EVICT` | release, tool, test | other |
 | `TF_CACHE_WHY` | release, tool, test | other |
+| `TF_CANONICAL_ROPE` | release, tool, test | other |
 | `TF_CHECKPOINT_REVISION` | release, tool, test | other |
 | `TF_COMM_BACKEND` | release, tool, test | other |
 | `TF_COOP_SPLIT` | release, tool, test | other |
@@ -286,6 +303,9 @@ reports the setting's own value, does not count as logging.
 | `TF_CUDA_SEGMENTS` | release, tool, test | other |
 | `TF_CUDA_TEST_ATTN_MT2` | release, tool, test | other |
 | `TF_CUDA_TEST_MLP128` | release, tool, test | other |
+| `TF_CUDA_TFQ5_SHAPE_SPLITK` | release, tool, test | other |
+| `TF_DENSE_DECODE_GRAPH` | release, tool, test | other |
+| `TF_DENSE_PROMPT_BF16` | release, tool, test | other |
 | `TF_DFLASH_GRAPH` | release, tool, test | other |
 | `TF_DFLASH_QL_SPAN` | release, tool, test | other |
 | `TF_DORY_COPIES` | release, tool, test | other |
@@ -412,16 +432,19 @@ reports the setting's own value, does not count as logging.
 | `TF_DSV41_L2PF_PACE_SITES` | tool, test | other |
 | `TF_DSV41_L2PF_ROWS` | tool, test | other |
 | `TF_DSV41_L2PF_SITES` | tool, test | other |
+| `TF_DSV41_LANE_ALLOC` | tool, test | other |
 | `TF_DSV41_LAYERS` | tool, test | other |
-| `TF_DSV41_LIN2` | tool, test | other |
-| `TF_DSV41_LIN2_CLUSTER` | tool, test | other |
-| `TF_DSV41_LIN2_PF` | tool, test | other |
-| `TF_DSV41_LIN2_WK` | tool, test | other |
+| `TF_DSV41_LAYER_HASH` | tool, test | writes-content |
+| `TF_DSV41_LIN2` | release, tool, test | other |
+| `TF_DSV41_LIN2_CLUSTER` | release, tool, test | other |
+| `TF_DSV41_LIN2_PF` | release, tool, test | other |
+| `TF_DSV41_LIN2_WK` | release, tool, test | other |
 | `TF_DSV41_LONG_PROMPT` | tool, test | other |
 | `TF_DSV41_LOOKUP` | tool, test | other |
 | `TF_DSV41_LOOKUP_MIN` | tool, test | other |
 | `TF_DSV41_LOOKUP_PLAN` | tool, test | other |
 | `TF_DSV41_MARKOV_GPU` | tool, test | other |
+| `TF_DSV41_MARKOV_TOPK` | test | other |
 | `TF_DSV41_MAX_ROWS` | tool, test | other |
 | `TF_DSV41_MHC_DEFER` | tool, test | other |
 | `TF_DSV41_MHC_DEFER_AT` | tool, test | other |
@@ -553,12 +576,17 @@ reports the setting's own value, does not count as logging.
 | `TF_FLASHNEXT_KV_PAGES_ALL` | release, tool, test | other |
 | `TF_FLASHNEXT_KV_PAGE_TEST` | release, tool, test | other |
 | `TF_FLASHNEXT_LANE_PARTS` | release, tool, test | other |
+| `TF_FLASHNEXT_LANE_PRICES` | release, tool, test | other |
 | `TF_FLASHNEXT_LOAD_THREADS` | release, tool, test | other |
 | `TF_FLASHNEXT_LOGITS` | release, tool, test | writes-content |
+| `TF_FLASHNEXT_LOOP_GRAPHS` | release, tool, test | other |
+| `TF_FLASHNEXT_LOOP_LATE` | release, tool, test | other |
 | `TF_FLASHNEXT_OWNED` | release, tool, test | other |
+| `TF_FLASHNEXT_PENALTIES` | release, tool, test | other |
 | `TF_FLASHNEXT_PLE_IO` | release, tool, test | other |
 | `TF_FLASHNEXT_PREFILL_MTP_LEAN` | release, tool, test | other |
 | `TF_FLASHNEXT_PROFILE` | release, tool, test | logs |
+| `TF_FLASHNEXT_ROUND_PROFILE` | release, tool, test | logs |
 | `TF_FLASHNEXT_PROMPT` | release, tool, test | other |
 | `TF_FLASHNEXT_PROMPT_BF16` | release, tool, test | other |
 | `TF_FLASHNEXT_PROMPT_EXPERT_TILE` | release, tool, test | other |
@@ -574,11 +602,13 @@ reports the setting's own value, does not count as logging.
 | `TF_FLASHNEXT_SPLIT_DENSE` | release, tool, test | other |
 | `TF_FLASHNEXT_TABLE_WARM` | release, tool, test | other |
 | `TF_FLASHNEXT_TEMPERATURE` | release, tool, test | other |
+| `TF_FLASHNEXT_TFQ3_MMA` | release, tool, test | other |
 | `TF_FLASHNEXT_TOP_K` | release, tool, test | other |
 | `TF_FLASHNEXT_TOP_P` | release, tool, test | other |
 | `TF_FLASHNEXT_TP` | release, tool, test | loads |
 | `TF_FLASHNEXT_VERIFY_HOST_LOGITS` | release, tool, test | other |
 | `TF_FLASHNEXT_WARM_AHEAD` | release, tool, test | other |
+| `TF_FLASHNEXT_WARM_ASYNC` | release, tool, test | other |
 | `TF_FLASHNEXT_WINDOW_CHECK` | release, tool, test | other |
 | `TF_FLASHNEXT_WINDOW_GRAPH` | release, tool, test | other |
 | `TF_FLASHNEXT_WINDOW_GRAPH_PARITY` | release, tool, test | other |
@@ -589,6 +619,7 @@ reports the setting's own value, does not count as logging.
 | `TF_GEMMA4_ARGMAX_GRAPH` | release, tool, test | other |
 | `TF_GEMMA4_CHUNK_SOLO` | release, tool, test | other |
 | `TF_GEMMA4_COPIES` | release, tool, test | other |
+| `TF_GEMMA4_FUSE_ROWS` | release, tool, test | other |
 | `TF_GLM_CHUNK_SOLO` | release, tool, test | other |
 | `TF_GLM_CLEAR_THINKING` | release, tool, test | other |
 | `TF_GLM_CONTEXT_CEILING` | release, tool, test | other |
@@ -596,6 +627,7 @@ reports the setting's own value, does not count as logging.
 | `TF_GLM_DENSE_BITS` | release, tool, test | other |
 | `TF_GLM_DFLASH2_LOG` | release, tool, test | logs-content |
 | `TF_GLM_DFLASH2_PROF` | release, tool, test | logs |
+| `TF_GLM_DFLASH_MAX_CTX` | release, tool, test | other |
 | `TF_GLM_DRAFT_BETA` | release, tool, test | other |
 | `TF_GLM_DRAFT_CONFIDENCE` | release, tool, test | other |
 | `TF_GLM_DRAFT_CUTS` | release, tool, test | other |
@@ -614,8 +646,10 @@ reports the setting's own value, does not count as logging.
 | `TF_GLM_KDA_DECODE_WIDE` | release, tool, test | other |
 | `TF_GLM_KDA_PAD` | release, tool, test | other |
 | `TF_GLM_KEEP_SEQS` | release, tool, test | other |
+| `TF_GLM_KEYED_DRAFTS` | release, tool, test | other |
 | `TF_GLM_KV_HOST` | release, tool, test | other |
 | `TF_GLM_KV_HOST_GIB` | release, tool, test | other |
+| `TF_GLM_KV_SPLIT` | release, tool, test | other |
 | `TF_GLM_KV_HOST_SHARED` | release, tool, test | other |
 | `TF_GLM_KV_LIVE_HALF` | release, tool, test | other |
 | `TF_GLM_KV_SHARE` | release, tool, test | other |
@@ -633,6 +667,7 @@ reports the setting's own value, does not count as logging.
 | `TF_GLM_PAIR_EXPERTS` | release, tool, test | other |
 | `TF_GLM_PDL` | release, tool, test | other |
 | `TF_GLM_PREFILL_REDUCE` | release, tool, test | other |
+| `TF_GLM_PRICED_WINDOWS` | release, tool, test | other |
 | `TF_GLM_PROF` | release, tool, test | logs |
 | `TF_GLM_PROMPT_K` | release, tool, test | other |
 | `TF_GLM_PROMPT_PAIR` | release, tool, test | other |
@@ -643,10 +678,13 @@ reports the setting's own value, does not count as logging.
 | `TF_GLM_ROCE_MULTI` | release, tool, test | other |
 | `TF_GLM_SHARED` | release, tool, test | other |
 | `TF_GLM_SHARED_EXPERT` | release, tool, test | other |
+| `TF_GLM_STARTUP_WARMUP` | release, tool, test | other |
 | `TF_GLM_VISION_FUSED` | release, tool, test | other |
 | `TF_GLM_VISION_HOST` | release, tool, test | other |
 | `TF_GLM_WIDE_EXPERT_TILE` | release, tool, test | other |
 | `TF_GLM_WORLD` | release, tool, test | other |
+| `TF_GRAMMAR_HEAD_SUBSET` | release, tool, test | other |
+| `TF_GRAMMAR_HEAD_SUBSET_MAX` | release, tool, test | other |
 | `TF_GRAPH_CACHE` | release, tool, test | other |
 | `TF_GRAPH_LOG` | release, tool, test | logs |
 | `TF_HEAD_GEOMETRY` | release, tool, test | other |
@@ -669,14 +707,20 @@ reports the setting's own value, does not count as logging.
 | `TF_HY4_PROF` | release, tool, test | logs |
 | `TF_HY4_SHARD_REP` | release, tool, test | other |
 | `TF_HY4_SWA_GRAPH` | release, tool, test | other |
+| `TF_IMPRINT_MIN_NEW_TOKENS` | release, tool, test | other |
+| `TF_IMPRINT_MIN_TOKENS` | release, tool, test | other |
+| `TF_IMPRINT_MIN_TURNS` | release, tool, test | other |
 | `TF_IMPRINT_VERIFY` | release, tool, test | other |
 | `TF_INK2_GPU_TOKENS` | release, tool, test | other |
+| `TF_INK2_PREFILL_1024` | release, tool, test | other |
 | `TF_INK2_PROF` | release, tool, test | logs |
 | `TF_INK2_ROUND_TRACE` | release, tool, test | logs-content |
 | `TF_INKLING2_BATCH_RESET` | release, tool, test | other |
-| `TF_INKLING2_PREFILL_CHUNKS` | release, tool, test | other |
+| `TF_INKLING2_COMMIT_VISITS` | release, tool, test | other |
 | `TF_INKLING2_DRAFT_HEAD_Q4` | release, tool, test | other |
 | `TF_INKLING2_EXL3_DIR` | release, tool, test | loads |
+| `TF_INKLING2_FEWER_LAUNCHES` | release, tool, test | other |
+| `TF_INKLING2_PREFILL_CHUNKS` | release, tool, test | other |
 | `TF_INKLING2_RELBIAS` | release, tool, test | other |
 | `TF_INK_AUTO_DRAFTER` | release, tool, test | other |
 | `TF_INK_DF2_CHANCES` | release, tool, test | other |
@@ -706,14 +750,17 @@ reports the setting's own value, does not count as logging.
 | `TF_KV_SHARE` | release, tool, test | other |
 | `TF_LANE_TRACE` | release, tool, test | writes |
 | `TF_LFM3_METAL_WARM_TURNS` | release, tool, test | other |
+| `TF_LFM3_PARALLEL_REPAIR` | release, tool, test | other |
 | `TF_LOAD_DIRECT` | release, tool, test | other |
 | `TF_LOAD_PREFETCH` | release, tool, test | other |
 | `TF_LORA_CACHE_MIB` | release, tool, test | other |
 | `TF_LORA_DIR` | release, tool, test | loads |
+| `TF_LORA_ZERO_SKIP` | release, tool, test | other |
 | `TF_METAL4` | release, tool, test | other |
 | `TF_METAL4_TIMELINE` | release, tool, test | logs |
 | `TF_MINIMAX_COPIES` | release, tool, test | other |
 | `TF_MINIMAX_GRAPHS` | release, tool, test | other |
+| `TF_MINIMAX_Q8_GROUPED` | release, tool, test | other |
 | `TF_MINIMAX_RANK` | release, tool, test | other |
 | `TF_MINIMAX_WORLD` | release, tool, test | other |
 | `TF_MTP_BATCH` | release, tool, test | other |
@@ -729,6 +776,7 @@ reports the setting's own value, does not count as logging.
 | `TF_NEMOTRON_WORLD` | release, tool, test | other |
 | `TF_NO_TREES` | release, tool, test | other |
 | `TF_NVFP4_DECODE_WARPS` | release, tool, test | other |
+| `TF_PLE_READAHEAD` | release, tool, test | other |
 | `TF_POLICY` | tool, test | other |
 | `TF_PROMPT_INTERMEDIATE` | release, tool, test | other |
 | `TF_PROMPT_ROWS` | release, tool, test | other |
@@ -747,12 +795,17 @@ reports the setting's own value, does not count as logging.
 | `TF_Q27_POCKET_OFF` | release, tool, test | other |
 | `TF_Q27_PROFILE` | release, tool, test | logs |
 | `TF_Q27_QK` | release, tool, test | other |
+| `TF_Q27_GPU_SEEDED_DRAW` | release, tool, test | other |
 | `TF_Q27_TAIL` | release, tool, test | other |
+| `TF_Q35_ACTIVE_TABLES` | release, tool, test | other |
+| `TF_Q35_CAPTURE` | release, tool, test | other |
 | `TF_Q35_DFLASH_ABSORB_BATCH` | release, tool, test | other |
 | `TF_Q35_DFLASH_TRACE` | release, tool, test | writes-content |
 | `TF_Q35_GROUP_PROJ` | release, tool, test | other |
+| `TF_Q35_SKIP_XS` | release, tool, test | other |
 | `TF_QMMF_HALF_BELOW` | release, tool, test | other |
 | `TF_QMMF_HALF_BN` | release, tool, test | other |
+| `TF_QMMF_PROMPT16_SMALLM` | release, tool, test | other |
 | `TF_QWEN27_COPIES` | release, tool, test | other |
 | `TF_QWEN27_FIT_FOOTPRINT_BYTES` | release, tool, test | other |
 | `TF_QWEN27_FIT_RAM_BYTES` | release, tool, test | other |
@@ -768,9 +821,19 @@ reports the setting's own value, does not count as logging.
 | `TF_QWEN35_ATTN_ALL_ROWS` | release, tool, test | other |
 | `TF_QWEN35_CHUNK` | release, tool, test | other |
 | `TF_QWEN35_CHUNK_SOLO` | release, tool, test | other |
+| `TF_QWEN35_GPU_ACCEPT` | release, tool, test | other |
 | `TF_QWEN35_METAL_KV_PAGES` | release, tool, test | other |
 | `TF_QWEN35_METAL_SERIAL` | release, tool, test | other |
-| `TF_QWEN4_PROFILE` | release, tool | logs |
+| `TF_QWEN4_PROFILE` | release, tool, test | logs |
+| `TF_QWEN4_EXPERT_BLOCKS` | release, tool, test | other |
+| `TF_QWEN4_EXPERT_BLOCKS_CHECK` | release, tool, test | logs |
+| `TF_X_PROBE_CACHE` | release, tool, test | writes, loads |
+| `TF_X_PROBE_CACHE_DIR` | release, tool, test | writes, loads |
+| `TF_X_DRAFT_CACHE` | release, tool, test | writes, loads |
+| `TF_X_DRAFT_CACHE_DIR` | release, tool, test | writes, loads |
+| `TF_QWEN4_PROFILE` | release, tool, test | logs |
+| `TF_X_DRAFT_ATTN_KV` | release, tool, test | other |
+| `TF_X_DRAFT_GATHER` | release, tool, test | other |
 | `TF_QWEN_BYTEHINGE_EMBED` | release, tool, test | other |
 | `TF_QWEN_DECODE_W2` | release, tool, test | other |
 | `TF_QWEN_DRAFT_FULL_HEAD` | release, tool, test | other |
@@ -786,12 +849,15 @@ reports the setting's own value, does not count as logging.
 | `TF_QWEN_KV_SNAPSHOT_GPU` | release, tool, test | other |
 | `TF_QWEN_LAZY_SAVE` | release, tool, test | other |
 | `TF_QWEN_LAZY_SAVE_VERIFY` | release, tool, test | other |
+| `TF_QWEN_MERGE_WIDE` | release, tool, test | other |
+| `TF_QWEN_MLP_SEG` | release, tool, test | other |
 | `TF_QWEN_PDL` | release, tool, test | other |
 | `TF_QWEN_POOL_LOG` | release, tool, test | logs |
 | `TF_QWEN_PROMPT_COOP` | release, tool, test | other |
 | `TF_QWEN_PROMPT_SPLITK` | release, tool, test | other |
 | `TF_QWEN_PROMPT_SPLITK_VERIFY` | release, tool, test | other |
 | `TF_QWEN_REQUEST_STARTS` | release, tool, test | other |
+| `TF_QWEN_STARTS_MERGE` | release, tool, test | other |
 | `TF_RANK_SECRET_FILE` | release, tool, test | loads |
 | `TF_ROCE` | release, tool, test | other |
 | `TF_ROCE_GID_INDEX` | release, tool, test | other |
@@ -822,6 +888,7 @@ reports the setting's own value, does not count as logging.
 | `TF_SLIDE_TAP_CHECK` | release, tool, test | logs |
 | `TF_SLIDE_TRACE` | release, tool, test | logs-content |
 | `TF_SPARK_COPIES` | release, tool, test | other |
+| `TF_SSE_KEEPALIVE_DELTA` | release, tool, test | other |
 | `TF_SSE_KEEPALIVE_S` | release, tool, test | other |
 | `TF_STAGE_PEERS` | release, tool, test | other |
 | `TF_STAGE_RANK` | release, tool, test | other |
@@ -830,16 +897,20 @@ reports the setting's own value, does not count as logging.
 | `TF_STAGE_WORLD` | release, tool, test | other |
 | `TF_STARTUP_RECEIPT` | release, tool | logs |
 | `TF_TEST_RECEIPTS` | test | logs |
+| `TF_TFQ5_SHAPE_SPLIT` | release, tool, test | other |
 | `TF_TIMING` | release, tool, test | logs |
 | `TF_TP_ALLOW_HOST_ONLY` | tool | other |
 | `TF_TP_DEVICE` | release, tool, test | other |
 | `TF_TP_FAILFAST` | release, tool, test | other |
 | `TF_TP_FAILFAST_GRACE_S` | release, tool, test | other |
 | `TF_TP_HOST_SYNC` | release, tool, test | other |
+| `TF_TP_INBOX` | release, tool, test | other |
 | `TF_TP_KERNEL_IMAGE` | release, tool, test | loads |
 | `TF_TP_LINK` | release, tool, test | other |
 | `TF_TP_LISTEN` | release, tool, test | other |
 | `TF_TP_LOCAL` | release, tool, test | other |
+| `TF_TP_MAILBOX_CE_KB` | release, tool, test | other |
+| `TF_TP_MAILBOX_LL_KB` | release, tool, test | other |
 | `TF_TP_MAILBOX_MAX_KB` | release, tool, test | other |
 | `TF_TP_MAILBOX_TIMEOUT_S` | release, tool, test | other |
 | `TF_TP_MASTER` | release, tool, test | other |
@@ -867,6 +938,7 @@ reports the setting's own value, does not count as logging.
 | `TF_TP_STATS` | release, tool, test | logs |
 | `TF_TP_TRACE` | release, tool, test | logs |
 | `TF_TP_WORLD` | release, tool, test | other |
+| `TF_UOCR_GROUPED_PROMPT` | release, tool, test | other |
 | `TMP` | release, tool, test | writes |
 | `TMPDIR` | release, tool, test | writes |
 | `USERPROFILE` | release, tool, test | writes-content, loads |
@@ -878,6 +950,10 @@ reports the setting's own value, does not count as logging.
 | `XPU_A8_SITES` | tool, test | other |
 | `XPU_A8_SITES4` | tool, test | other |
 | `XPU_A8_ZEBIN` | tool | loads |
+| `XPU_ATTN_PREF` | tool, test | other |
+| `XPU_BIASCORR_ALLOW_PARTIAL` | tool, test | other |
+| `XPU_BIASCORR_FILE` | tool, test | loads |
+| `XPU_BIASCORR_TAG_AUDIT` | tool | logs |
 | `XPU_BLOCK` | tool, test | other |
 | `XPU_CHUNK` | tool, test | other |
 | `XPU_CHUNK_SOLO` | tool, test | other |
@@ -891,8 +967,16 @@ reports the setting's own value, does not count as logging.
 | `XPU_FIDELITY` | tool | logs-content |
 | `XPU_FIDELITY_CACHE` | tool | writes-content, loads |
 | `XPU_FLASHNEXT_WARM` | tool, test | other |
+| `XPU_FP64_GDN_LAYERS` | tool, test | logs |
+| `XPU_FP64_HEAD` | tool, test | logs |
+| `XPU_FP64_LAYERS` | tool, test | logs |
+| `XPU_FP64_LOAD_X` | tool | loads |
 | `XPU_FP64_REF` | tool | logs |
+| `XPU_FP64_SAVE_X` | tool | writes-content |
+| `XPU_FP64_SWIGLU_MAX_REL_L2` | tool | other |
+| `XPU_FP64_THREADS` | tool, test | other |
 | `XPU_GEMM_ZEBIN` | tool | loads |
+| `XPU_HOST_CACHE` | tool, test | other |
 | `XPU_KV8` | tool, test | other |
 | `XPU_KV_INT8` | tool, test | other |
 | `XPU_MTP` | tool, test | other |

@@ -240,6 +240,14 @@ pub const Methods = struct {
                                     cm.ResultType == vk.VK_COMPONENT_TYPE_FLOAT16_KHR)
                                 {
                                     caps.has_wmma_fp16_f16 = true;
+                                } else if (cm.AType == vk.VK_COMPONENT_TYPE_BFLOAT16_KHR and
+                                    cm.BType == vk.VK_COMPONENT_TYPE_BFLOAT16_KHR and
+                                    cm.CType == vk.VK_COMPONENT_TYPE_FLOAT32_KHR and
+                                    cm.ResultType == vk.VK_COMPONENT_TYPE_FLOAT32_KHR and
+                                    ext_bf16 and bf16_feats.shaderBFloat16Type != 0 and
+                                    bf16_feats.shaderBFloat16CooperativeMatrix != 0)
+                                {
+                                    caps.has_wmma_bf16_f32 = true;
                                 } else if (cm.AType == vk.VK_COMPONENT_TYPE_SINT8_KHR and
                                     cm.BType == vk.VK_COMPONENT_TYPE_SINT8_KHR and
                                     cm.CType == vk.VK_COMPONENT_TYPE_SINT32_KHR and
@@ -342,6 +350,7 @@ pub const Methods = struct {
         var en_feats2 = vk.VkPhysicalDeviceFeatures2{
             .features = .{
                 .shaderInt64 = feats2.features.shaderInt64,
+                .shaderFloat64 = feats2.features.shaderFloat64,
                 .shaderInt16 = feats2.features.shaderInt16,
                 .textureCompressionBC = feats2.features.textureCompressionBC,
                 .sparseBinding = @intFromBool(caps.has_sparse_buffers),
@@ -429,7 +438,7 @@ pub const Methods = struct {
             }
         }
 
-        const enable_coop = caps.has_wmma_fp16_f32 or caps.has_wmma_fp16_f16 or caps.has_wmma_i8_i32;
+        const enable_coop = caps.has_wmma_fp16_f32 or caps.has_wmma_fp16_f16 or caps.has_wmma_bf16_f32 or caps.has_wmma_i8_i32;
         if (enable_coop) {
             chainPNext(&en_feats2.pNext, &en_coop);
             en_exts[en_ext_count] = "VK_KHR_cooperative_matrix";

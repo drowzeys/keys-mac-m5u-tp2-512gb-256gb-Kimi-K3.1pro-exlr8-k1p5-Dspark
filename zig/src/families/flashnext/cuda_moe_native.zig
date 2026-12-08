@@ -3,7 +3,6 @@ const cuda = @import("cuda");
 const wt = @import("cuda_prompt_wt.zig");
 const mixed = @import("cuda_mixed_experts.zig");
 const nvfp4_tile = @import("cuda_nvfp4_tile.zig");
-const zs = @import("cuda_zero_slice.zig");
 const shared = @import("cuda_batch_side.zig");
 const exchange = @import("cuda_moe_exchange.zig");
 const Kernels = @import("cuda_batch_kernels.zig").Kernels;
@@ -19,7 +18,7 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
         const owned = &native.experts;
         const picks = if (native.world == 1) s.picks else try ownPicks(self, s.picks, s.picks_ep, pairs, owned.first, owned.count);
         const y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
-        if (zs.clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
+        if (clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
         const side = try shared.fork(self, native, n);
         const sl: u32 = @intCast(s.slots);
         try tk.moe(self.stream, tl.layer, s.mixed, dims, picks, sl, s.y, sl, n, sl - 1, 0.0, .swiglu_plain, false, true);
@@ -36,10 +35,17 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
         const owned = &native.experts;
         const picks = if (native.world == 1) s.picks else try ownPicks(self, s.picks, s.picks_ep, pairs, owned.first, owned.count);
         const y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
-        if (zs.clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
+        if (clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
         const side = try shared.fork(self, native, n);
         const sl: u32 = @intCast(s.slots);
-        try tk.moe(self.stream, tl.layer, s.mixed, dims, picks, sl, s.y, sl, n, sl - 1, 0.0, 1, true);
+        if (self.k.forms.tfq3Mma(tl.layer.has_tfq4)) {
+            const mma = self.k.tfq3_mma orelse return error.UnsupportedQuantization;
+            const e = owned.count + 1;
+            const skip: i32 = @intCast(owned.count);
+            try mma.run(tk, self.k.router, self.stream, tl.layer, s.mixed, dims, picks, sl, plan, s.moe_act, s.y, sl, n, e, skip, cuda.tfq3.moe_mma.tileFor(n), 0.0, 1, true);
+        } else {
+            try tk.moe(self.stream, tl.layer, s.mixed, dims, picks, sl, s.y, sl, n, sl - 1, 0.0, 1, true);
+        }
         if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").run(self, native, n);
         if (native.world != 1) {
             const collective = self.m.collective orelse return error.TensorParallelUnavailable;
@@ -54,7 +60,7 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
     const skip: i32 = @intCast(owned.count);
     const picks = if (native.world == 1) s.picks else try ownPicks(self, s.picks, s.picks_ep, pairs, owned.first, owned.count);
     const y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
-    if (zs.clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
+    if (clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
     const side = try shared.fork(self, native, n);
     switch (owned.format) {
         .nvfp4 => {
@@ -73,6 +79,11 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
         if (exchange.rowSplit(native.world, n)) return exchange.run(self, collective, n);
         try collective.sum(self.stream, s.y, pairs * dims);
     }
+}
+
+/// One rank's down kernel and sharedScatter write every MoE slot; another rank needs y cleared for the rank sum.
+pub fn clearsY(world: usize, rank: usize) bool {
+    return world != 1 or rank != 0;
 }
 
 /// `picks` as this rank's expert ids into `out`: its own experts from 0, every other id (and the shared slot) `count`.

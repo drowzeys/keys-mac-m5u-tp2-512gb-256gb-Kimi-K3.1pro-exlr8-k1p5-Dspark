@@ -11,7 +11,7 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
     const host = b.graph.host;
     @import("page_disk_host.zig").files(b, mods, step);
     const gather_post = b.step("test-glm-gather-post-host", "Actual RoCE post ABI, shape refusals and GLM rank agreement without a GPU");
-    for ([_]*std.Build.Module{ cuda, glm }) |m| gather_post.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = &.{"GLM gather post:"} })).step);
+    for ([_]*std.Build.Module{ cuda, glm }) |m| gather_post.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = &.{ "GLM gather post:", "RoCE sumF32:" } })).step);
 
     const decode_contract = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("zig/tests/cuda/contract_glm_decode_host.zig"),
@@ -29,6 +29,7 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
     step.dependOn(&page_disk_run.step);
 
     @import("glm_wide_expert_host.zig").steps(b, cuda, glm, mods.core, step);
+    @import("glm_priced_windows_host.zig").steps(b, cuda, glm, mods.lanes, step);
     const pdl = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM PDL policy:"} }));
     b.step("test-glm-pdl-policy-host", "GLM PDL environment and compute-capability launch policy without a GPU").dependOn(&pdl.step);
     step.dependOn(&pdl.step);
@@ -51,6 +52,10 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
     b.step("test-execution-witness-glm-host", "GLM's witness path, expert width and rank agreement without a GPU").dependOn(&witness.step);
     step.dependOn(&witness.step);
     b.step("test-glm-relay-host", "GLM relay options before device setup").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM relay integration:"} })).step);
+    // bi leaves every owner's slots as the relay's, so the unchanged glue folds the same bits (uneven pieces too)
+    const parity = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM bi parity:"} }));
+    b.step("test-glm-bi-parity-host", "bi parity with the ring relay's slots and fold, without a GPU").dependOn(&parity.step);
+    step.dependOn(&parity.step);
     const warm = b.createModule(.{ .root_source_file = b.path("zig/src/families/glm/cuda_warm_peers_test.zig"), .target = host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "cuda", .module = cuda }, .{ .name = "heat", .module = mods.heat } } });
     const warm_run = b.addRunArtifact(b.addTest(.{ .root_module = warm, .filters = &.{"GLM warm peers:"} }));
     b.step("test-glm-warm-peers-host", "Selected GLM warm-up peers and NCCL posting failures without devices").dependOn(&warm_run.step);
@@ -91,6 +96,10 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
     rev25.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{ "GLM index:", "GLM strict env:", "TF_GLM_INDEX_SPLIT:", "GLM REV25 E8:" } })).step);
     const kv8_run = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM FP8 KV:"} }));
     b.step("test-glm-fp8-kv-host", "GLM latent cache layout, mode agreement and recorded CUDA launches without devices").dependOn(&kv8_run.step);
+    const regions_run = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{ "GLM KV split:", "TF_GLM_KV_SPLIT:", "GLM strict env:" } }));
+    const regions_step = b.step("test-glm-regions-host", "GLM KV split ownership, wire, settings and recorded launches without a GPU");
+    regions_step.dependOn(&regions_run.step);
+    regions_step.dependOn(&startup_run.step);
     step.dependOn(&kv8_run.step);
     const graphs_run = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM graphs:"} }));
     b.step("test-glm-graphs-host", "TF_GLM_GRAPHS keys: what replays, what moves a graph in place, what takes another").dependOn(&graphs_run.step);

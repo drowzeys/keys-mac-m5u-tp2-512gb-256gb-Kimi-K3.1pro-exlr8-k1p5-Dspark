@@ -17,6 +17,7 @@ const cuda_dfly = @import("dfly.zig");
 const cuda_prof = @import("prof.zig");
 const cuda_sample = @import("sample.zig");
 const cuda_tp = @import("tp.zig");
+const cmedia = @import("media.zig");
 const cuda_pages = @import("pages.zig");
 
 const Config = config.Config;
@@ -41,8 +42,9 @@ pub const AllKernels = struct {
     sample_mod: cuda.Module,
     draws: cuda.sample.Draws,
 
-    pub fn load(ctx: *const cuda.Context) !AllKernels {
-        var layer = try cuda_layer.Kernels.load(ctx);
+    /// `stored`: the build's MLP storage (names.Stored.read); an NVFP4 build adds the NVFP4 expert kernels.
+    pub fn load(ctx: *const cuda.Context, stored: names.Stored) !AllKernels {
+        var layer = try cuda_layer.Kernels.load(ctx, stored);
         errdefer layer.deinit();
         var idx = try cuda_index.Kernels.load(ctx.d);
         errdefer idx.unload();
@@ -124,6 +126,7 @@ pub const Seq = struct {
     dfly_topk: DeviceBuffer, // i32 [5][max_window][2048]: saved target topk for DFly2 past 2K context
     history: []u32,
     mrope_delta: i32 = 0,
+    media: ?cmedia.SeqMedia = null,
 
     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, c: Config, layer_ids: []const usize, n_indexed: usize, asked_cap: usize, fmt: cuda_cache.Format) !Seq {
         const cap = std.mem.alignForward(usize, @max(asked_cap, 64), 64);
@@ -144,6 +147,7 @@ pub const Seq = struct {
     }
 
     pub fn deinit(sq: *Seq) void {
+        if (sq.media) |*sm| sm.deinit();
         sq.gpa.free(sq.history);
         sq.dfly_topk.free();
         sq.last_hidden.free();
@@ -292,12 +296,13 @@ pub const Model = struct {
                 dropCheckpointCache(&ck);
                 ck.close();
             }
-            head = try cuda_head.Head.load(d, try names.top(&ck, text_cfg), c, opts.at);
+            const stored = try names.storedFor(gpa, io, dir, &ck, text_cfg, k.layer.mlp.fp4x != null);
+            head = try cuda_head.Head.load(d, try names.topAs(&ck, text_cfg, stored), c, opts.at);
             errdefer head.deinit();
             // TF_HY4_SHARD_REP=0 keeps qkv_a and latent_down whole on every rank (on: world 4 gains 0.96 ms a token)
             const shard_rep = opts.tp_sess != null and try env.read(bool, "TF_HY4_SHARD_REP", true);
             for (0..active) |l_idx| {
-                const l = try names.layer(&ck, text_cfg, l_idx);
+                const l = try names.layerAs(&ck, text_cfg, l_idx, stored);
                 layers[l_idx] = try cuda_layer.Layer.loadEx(gpa, d, l, c, l_idx, opts.at, shard_rep);
                 if (l.attn.indexer) |ix| {
                     idx_w[l_idx] = try cuda_index.weights.Weights.load(d, gpa, ix, c);
@@ -313,7 +318,7 @@ pub const Model = struct {
                 loaded_layers = l_idx + 1;
                 if (loaded_layers % 4 == 0) dropCheckpointCache(&ck);
             }
-            if (try cuda_dfly.Weights.enabled() and active == c.layers and c.hidden == cuda_dfly.hidden and cuda_dfly.Weights.present(&ck)) {
+            if (c.dfly_layers != 0 and try cuda_dfly.Weights.enabled() and active == c.layers and c.hidden == cuda_dfly.hidden and cuda_dfly.Weights.present(&ck)) {
                 dfly_w = try cuda_dfly.Weights.load(gpa, d, &ck, c, opts.at);
                 std.log.info("[tensorfold] hy4: loaded DFly2 5-layer built-in drafter (rank {d}/{d}, fp8_head={}, shard_rep={})", .{ opts.at.rank, opts.at.world, dfly_w.?.lm_head_fp8 != null, shard_rep });
             }

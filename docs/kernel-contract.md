@@ -151,6 +151,31 @@ native zebins the audit reads, so the GRF mode the record states is the loaded i
 id it ran on. `xpu-contract-run` runs it on this card. On a host without ocloc, `-Dxpu-images=DIR` links zebins that
 another host made with the commands the receipt records.
 
+The Xe2 matrix unit's arithmetic is a host function, `zig/src/core/contract/xe2_dpas.zig` (`mad`, `dot`): bf16 and f16
+sum groups of four products and tf32 groups of two, a tf32 operand being its f32 bits cut to ten mantissa bits. Group
+after group in slot order, each product is floored into a 27-bit window below the largest window exponent of the group
+and of the running sum while that sum is nonzero; a product's window exponent is the sum of its exponent fields, except
+that f16 normalises a subnormal operand first. The accumulator is added last with one round to nearest even. NaN, inf x
+0 and inf - inf give the one NaN `0xffc00000`; otherwise an infinity wins; an exact zero sum is +0. A DPAS-based XPU
+baseline names this model and its K-block order, and its contract computes the expected bits on the host: XPU-ATT-QK
+is eight chained k16 steps from +0 (K-block order 0 to 7), XPU-ATT-PV one k16 step a 16-key block in key order.
+
+`zig build -Dxpu-contract=true tf-xpu-xe2-dpas-check` builds the checker. It runs the corpus of `xe2_dpas_cases.zig`
+through the card's own DPAS and compares every output with the model bit for bit. The corpus has four parts: hand-built
+cases, each aimed at one rule; special values; a slot sweep, a product of 1 and two small products at every slot triple,
+whose result says which group each slot is in and in which order groups enter the window; and seeded random classes
+(`--tiles N` per class: tight, mid, subnormal, cancelling and near-cancelling, and for bf16 also wide and ties). Each
+planted fault (`Fault`) changes one rule: a window of 26 or 28 bits, groups halved, doubled or reversed, products and
+the running sum cut instead of floored, the accumulator first, normalisation flipped, a window that never closes or that
+narrows to the sum, rounding toward zero or ties away, flushed subnormals, IEEE's zero sign, rounded tf32 operands, the
+positive NaN, a chain of f32 fused multiply-adds, and an exact sum. The run fails if a fault is not caught on a format
+it applies to, if the sweep misses a window, group or order fault, or if the specials miss the NaN or the zero rule.
+`--emit FILE` writes the card's results on a sample of the corpus (`xe2_dpas_vectors.txt`); `zig build
+test-xe2-dpas-host` replays it without a card, checks that its operands are still this corpus's, in order, that the
+card's results catch every fault as the checker requires, and that each hand-built case catches one. The model was
+fitted and the vectors made on an Arc Pro B70 (BMG-G31) with compute runtime 26.35.39758.21 and IGC 2.41.5; a driver or
+IGC change is re-validated by running the checker, and a mismatch there means the baseline moved with the driver.
+
 The decode attention registration runs `attn_decode` followed by `attn_merge` as one operator: bf16 query rows,
 bf16 K/V cache and a tree table to bf16 attention rows. Gate 3 requires the bytes of the upstream `1a5644892` pair,
 whose decode grid is retained in `zig/kernels/xpu/contract_attn_upstream.cl`. It covers single rows and branching
@@ -554,7 +579,11 @@ weights and writing gate and beta to each other's outputs.
 
 HIP also checks Flash Next's indexer block score kernel (`tf_fn_idx_scores`, `contract_idx_scores.zig`, record in
 `hip_records_sparse.zig`): staging each tile's rows of `q` in LDS when `heads * dims <= 512`, checked against the
-fp64 relu-summed head dots with one control leaving out each row's last head (`shapes`).
+fp64 relu-summed head dots with one control leaving out each row's last head (`shapes`), and Flash Next's group-8
+lanes sparse attention (`tf_fn_sparse_lanes8_{f16,bf16}`, `contract_sparse_lanes.zig`, records in
+`hip_records_sparse.zig`): 1 wave per query head across groups of up to 8 query heads per kv head (Qwen4-35B's
+`16/2`, plus `8/1` and the non-full `7/1` edge), bit-equal to `tf_fn_sparse_parts8` and checked against float64 with
+one control halving the attention scale (`shapes`).
 
 HIP also checks EXL3's projections for decode rows (`exl3/exl3.hip`, CUDA's `exl3_block/linear.cu`): `tf_exl3_rot_in`
 (bf16 rows times suh, rotated by 128 and rounded to fp16) and `tf_exl3_linear` at 2, 3, 4, 5, 6 and 8 bits (mul1) on 4
@@ -567,6 +596,13 @@ HIP also checks DeepSeek-V4.1's indexer top-512 (`deepseek_v41/topk512.hip`, Met
 `contract_dsv41_topk512.zig`, records in `hip_records_dsv41.zig`) at Metal's served shapes, rows and rule, each row against
 the CPU's stable sort. Four controls, as on Metal: NaN ranked above +inf (`nonfinite`), ties going to the higher index
 and the last visible score dropped (`shapes`), and a write into its input (`repeat`).
+HIP also checks DeepSeek-V4.1's MoE route select (`deepseek_v41/route.hip`, `route.metal`'s `tf_dsv41_route_select`
+arithmetic, a wave a row and eight rows a block: `contract_dsv41_route.zig`, records in `hip_records_dsv41.zig`) for the
+backbone (`tf_dsv41_route_select_backbone`, 384 experts, 6 picks) and the drafter (`_drafter`, 128 and 3) at Metal's
+served shapes, rows and rule: a NaN logit or bias is never picked, ties go to the lower id, and each weight is its
+unbiased score over the picks' sum. Four controls a width, as on Metal: a tie going to the higher id and the bias added
+to the weight (`shapes`), a NaN key winning (`nonfinite`), and a weight written past the last row's picks (`repeat`).
+The decode launch that fuses the gate, the route and the plan (`tf_dsv41_route_gate_plan`) has no HIP port yet.
 
 HIP also checks Inkling 2's attention at Mini's 24 query and 8 key heads and at tiny-inkling2-mini's 4 and 2
 (`inkling2/attention.hip`, `contract_inkling2*.zig`, records in `hip_records_inkling2.zig`;
@@ -794,6 +830,106 @@ class with exact ties between two bf16 values. Eleven controls go red at `shapes
 `tanhf` for `ztanh`, the cap applied before the bf16 round, x * (1 / cap) for the division and W32 lanes for
 HIP-DOT-Q4's chains; then ties picked at the higher id, a NaN compared as the hardware does, and bf16 by truncation. Inkling 2's short convolutions, their rewind and its router picks have [their own page](kernel-contract-hip-inkling2.md).
 
+HIP names four baselines for Inkling 2's norms and attention residuals; the first two are the loop kernels' W32 sums,
+the same definitions under the same names. In a W32 sum, element e goes to lane (e / 8) % 32 of one wave, each lane's
+chain runs ascending from +0 through `fmaf`, and the 32 partials then join by an xor butterfly at offsets 1, 2, 4, 8 and
+16 (depth n / 32 + 5). HIP-RMS-W32 is rho: the W32 sum of `fmaf(x, x)`, mean = s / hidden, inv = 1 / sqrt(mean + eps)
+with eps the config's rms_norm_eps, a correctly rounded square root and division (not rsqrt), then x * inv.
+HIP-RETRIEVE-W32 is a residual's logits: the W32 sum of q * (x * inv), times binary32(1 / sqrt(hidden)), Mini's 1/48 and
+the tiny checkpoint's 1/16. `inkling2/w32.hpp` holds their lane step, butterfly and inverse, and
+`contract_inkling2_w32.zig` their host model, whose order cells are the loop contract's: the dot cell (+1, +2^24,
++1 and -2^24 at elements 0, 8, 16 and 24) sums to 1 under W32, 0 in one serial chain and 2 with the butterfly
+reversed, and the rho cell (2^12, then ones) sums its squares to 2^24 + 31 x hidden / 32 under W32 and to 2^24 in one
+serial chain. HIP-NORM-W weights a normed row: bf16(w * (x * inv)), the bf16 weight times x * inv, two f32 multiplies
+in that order and one bf16 round (round to nearest even, every NaN to 0x7fc0). HIP-AR-SHARES mixes a row's sources, the
+completed blocks in order and then the partial, for one query: the max of the logits from -inf in source order, e_j =
+zexp(logit_j - max) with `zexp` from `inkling2/zmath.hpp`, their sum from +0 in ascending source order, w_j = e_j / sum
+correctly rounded, and h = (+0 + w_0 z_0) + w_1 z_1 + ... with z_j = x_j * inv_j, each share an unfused product, added
+in ascending source order and kept in f32.
+
+HIP checks Inkling 2's norms and attention residuals (`inkling2/norms.hip`, `contract_inkling2_norms*.zig`, records in
+`hip_records_inkling2_norms.zig`; `tf-hip-kernel-contract image inkling2_norms`), in their own group. A block takes a
+row. `tf_ink2_embed` reads each row's int32 token id, its bf16 table row and embed_norm's weight, and writes bf16
+[rows][hidden] under HIP-RMS-W32 and HIP-NORM-W. `tf_ink2_ar` takes up to eight completed blocks (bf16 [rows][hidden])
+and the partial (bf16 or f32) against one to three f32 queries and writes each query's residual unrounded, f32
+[nq][rows][hidden], under HIP-RMS-W32, HIP-RETRIEVE-W32 and HIP-AR-SHARES; a wave finds a source's inverse and logits.
+`tf_ink2_mix` writes the same residual normed by its query's weight under HIP-RMS-W32 and HIP-NORM-W, bf16
+[nq][rows][hidden]; with no query it norms the partial alone, which serves layer 0's attention and the gated rows.
+`hip_norms.zig`'s `geometry` reads hidden_size, rms_norm_eps and the residual's sources (the blocks of
+n_layers_per_attn_res_block, then the partial) from the parsed config, and refuses by name a hidden_size that is not a
+multiple of 256 (`UnsupportedNormsHidden`, whose message names the field and its value); the hidden size is a launch
+argument, so every such width runs one build. The launches refuse a width of 0 or not a multiple of 256 by that name,
+more than eight blocks (`UnsupportedNormsSources`) and no query or more than three (`UnsupportedNormsQueries`); no
+rows or more than 2,048, a missing source, norm, id or out, a raw residual without queries, and a query-0 mix with
+blocks or more than one query (`Inkling2NormsShape`); and an id base off 4 bytes or any other base off 16 (`Inkling2NormsAlign`). The host model in
+`contract_inkling2_norms_ref.zig` restates the four baselines with `@mulAdd(f32)` lanes, Zig's f32 `@exp` and f32
+division, and `check` compares every output's bits, NaN as a class. The cells cover Inkling 2 Mini's and
+tiny-inkling2-mini's sliding, global and MLP residuals and mixes, query 0 on a bf16 and an f32 row, and the embedding,
+at 1, 4, 8, 16, 64 and 2,048 rows and one to nine sources; and the embedding, a global residual and a global mix at
+hidden 256 with rms_norm_eps 0.25, which a kernel that drops its eps fails. From two rows on, a residual's last row has
+banks of +-1,024 (x * inv exactly +-1) against the dot cell in its third query; from three rows on, the row before it
+starts with the rho cell. A norm's last row starts with 2^12 and then values in [1/2, 1], and at the checkpoints' eps a
+weight is found where the row's W32 and serial inverses round to different bf16. At 64 rows an invariance cell runs row 37 alone and requires the bytes
+it has inside the call. Gate 4's stress rows are +-1 with three +-256, +-1,024 where the residual is normed, and
+two-term queries, so every fp32 sum is exact in any order and fp16 squares overflow; at eps 0.25, a quarter zeros and
++-1, so mean + eps is exactly 1. Thirty-five controls go red at `shapes`, sixteen at each checkpoint and three at eps
+0.25: the embedding with rho's squares in one serial chain and x * inv rounded to bf16 before the weight; the residual with
+rsqrt, rho's squares or the dots in one serial chain, the butterfly reversed, squares rounded before their add, shares
+fused, the softmax and shares in descending source order and the device's `expf`; the mix with rho's squares in one
+serial chain, the butterfly reversed, the residual rounded to bf16 before its norm, the partial left out, x * inv
+rounded before the weight and query 0's norm skipped; and each kernel with its eps fixed at 1e-6.
+
+XPU checks Inkling 2's attention on the Arc Pro B70 at Mini's 24 query and 8 key heads, as the named baselines
+XPU-ATT-QK, -SOFTMAX, -PV, -FOLD-256, -FOLD-128 and -MERGE (kernels in `zig/kernels/xpu/inkling2/`, launch plan in
+`families/inkling2/xpu_attention.zig`, registrations in `contract_inkling2_{rows,prep,fill}.zig`, records in
+`xpu_records_inkling2.zig`, image `inkling2_attention` of `ink2_prep`, `ink2_rel_table`, `ink2_attn`, `ink2_attn_pq`
+and `ink2_merge`). The scores chain eight k16 DPAS steps over the 128 head dimensions from +0 (the Xe2 model above),
+then `(qk scale + bias) log2e` with the multiply and the add apart (`FP_CONTRACT OFF`); P is bf16 `exp2(s - mu)`;
+partials (m, l, o) are kept for 256 global or 128 sliding keys at absolute positions, and `ink2_merge` folds a row's
+chunks in order, then the sink as one raw logit with no value, then the sigmoid of the raw gate, rounding once to bf16.
+The merge uses the device's own `exp` and `exp2`, so the float64 bound carries their error. All three images are built
+with `-cl-fp32-correctly-rounded-divide-sqrt`, so `/` and sqrt are IEEE fp32; `exp`, `exp2`, `log` and `rsqrt` have no
+such option. Gate 3 has four byte comparisons. Two are against kernels frozen from the `ink-xpu-baseline` engine
+(`contract_inkling2_upstream*.cl`, KV8 off, built with the same divide flag): the served launches, and `ink2_prep` with
+`ink2_rel_table`. Two are of the new kernels against themselves: the verify and prompt launches against one-row decode,
+and three streams in one launch against each stream alone. `ink2_prep` is checked against a host model of its own
+arithmetic, bit for bit: the squares in the kernel's pairs, the card's reduce (`sub_group_reduce_add` adds halves onto
+halves: lanes i and i + 8, then i + 4, i + 2, i + 1), sqrt and `/` correctly rounded, `fmin(NaN, 1)` = 1 (no clip),
+`rsqrt` and `log` taken from the card itself: the probe is a separate image, `contract_probe`, whose source includes
+`attention.cl`: it runs them on the exact fp32 arguments the host reaches, and the model consumes the results. It is
+built so, because the compiler fuses a builtin's polynomial into `mad`s in a module that has no unfused multiply and
+add of its own and keeps it unfused in one that has; the soft cap of the Inkling 2 glue showed the difference. Both
+that and the order of `sub_group_reduce_add` (halves onto halves) are observations on this ocloc and IGC (compute
+runtime 26.35.39758.21, IGC 2.41.5) and on bmg-g31, not rules. The same exact model, replayed with fp16 and bf16 sums,
+serves gate 4, whose rows have integer sums that are exact in any order: the window is 0. `ink2_rel_table` is 16 fp32
+products added in tap order and rounded once to bf16, and is held to the bit too; a planted output one bf16 step off
+goes red. The exact-P rows and gate 4's rows (p = 1, integer sums,
+any context) are held to the bit with `bf16(fp32(o / l))`; the random-P rows keep their float64 bound for the card's
+`exp`, `exp2` and DPAS chain. Two planted builds of `ink2_prep` (`1 / native_sqrt` for `rsqrt` in the value norm,
+`native_sqrt` in the clip) go red at `shapes`, each one bf16 step off. Two exact cases pin P's bf16
+rounding (sliding and global): rows below position 64, q 0, no sink, gate 1 and integer values, where every sum is
+exact and each output must equal bf16(fp32(sum P v / sum P)), bit for bit with no tolerance, on gate 3's random rows
+and on gate 4's rows alike (the image's `/` is correctly rounded, so a quotient near a bf16 tie rounds as the host's
+IEEE division does). A third shape, one row at position 2, makes all 3,072 outputs such ties (l = 1.4375, 240 integer
+value triples); the same images built without the flag fail it on the card (output 2 of the 1 x 3,072 x 3 shape is one
+bf16 ulp off). Five planted controls go red at `shapes`: P cut to bf16 by truncation, a tile's 16-key blocks summed
+last to first in P.V, a 1,024-key fold in place of 256, no sink (a sink above every key, run as -inf, so dropping it
+moves the output by its whole size) and no gate. The NaN rule: prep writes a value row that is not finite as zeros and
+its key row as NaN, so a NaN key makes every row that sees it NaN (the float64 reference gives the same classes), and
+the panels also plant a NaN q, +inf and NaN sinks and infinite gates. `attend()` refuses, before any launch: a ring
+that is not whole 64-key tiles, a ring shorter than the window plus the call's rows less one (a global layer: shorter
+than its rows), a call with no streams, a prompt over more than one stream, a prompt whose first row is not row 0,
+partial buffers too small for the call or that cannot hold one prompt tile, and a tile table that is not the rows'. A
+prompt window is at most 24 tiles of 21 rows (504 rows). `Geometry.fromText` and `Kernels.load` refuse any geometry but
+the compiled one (24 query heads, 8 key heads, 1,024 positions): there is no per-geometry build yet. INT8 caches are
+outside it. The engine is not wired: the XPU open still refuses Inkling 2.
+
+On BF16 HIP builds (`gfx1100`, `gfx1151`, `gfx1201`), HIP also checks the wave32 BF16 decode kernels
+(`dense_decode_wave<DotBF16, 1>` for `m = 1` and `dense_decode_wave<DotBF16, 4>` for `2 <= m <= 4`, fp32 and BF16 out,
+records in `hip_records_qwen3.zig`). Each replaces `dense_gemm_block<DotBF16, 8>` byte for byte on identical GPU buffers
+across served decode shapes and column/K tile edges, with one planted control (`tf_ctl_dense_dec1_fold64`, folding every
+64 K elements instead of every 128-element group) going red through `replaces` at gate 3 (`shapes`).
+
 On gfx12, HIP also checks the WMMA dense tile (`dense_wmma12_gemm`, both block geometries, fp32 and BF16 out). The
 small block meets its depth-k bound. The big block (64-deep K steps over swizzled LDS rows) replaces the 32-deep block
 it was before #2245's second lever, byte for byte: gate 3 runs a frozen copy of that block (`tf_ref_wmma12_k32`, in the
@@ -816,7 +952,9 @@ RADIO's fused bias, activation and residual (`tf_vit_bias_act`) replaces `tf_vit
 CUDA also checks GLM-5.3-Flash's KV page kernels on a page table out of order: the latent write and the pooled keys
 (`tf_glm_lat_write`, `tf_glm_pool_keys`), the index scores and the selected tokens' rows (`tf_glm_scores`,
 `tf_glm_dsa_tokens`), and the MLA chunks through their merge (`tf_glm_chunks_16` and `tf_glm_chunks_32`, dense and
-sparse). Its prompt indexer (`tf_glm_index_scores`, `tf_glm_index_pools`) is bit-equal to `tf_glm_scores` and
+sparse). The same eight cases also run on `TF_GLM_KV_SPLIT`'s two regions (every page's pooled keys, then every page's
+latent rows), each launch with its region's table and stride, and each control giving it the other region's table.
+Its prompt indexer (`tf_glm_index_scores`, `tf_glm_index_pools`) is bit-equal to `tf_glm_scores` and
 `tf_glm_select_rows`, its decode windows' scores (`tf_glm_index_scores` at the decode tiling) to `tf_glm_scores`,
 and its decode select at a 1,024-thread block a row (`tf_glm_select_rows_wide`) and in spans over many blocks
 (`tf_glm_dsel_scan`, then `tf_glm_dsel_merge` a block a row) to `tf_glm_select_rows`; both stated
@@ -930,6 +1068,13 @@ shared expert): relu^2 up into act rows and down added into the shared expert's 
 down to fp32 and bf16, against float64, the neurons past the count NaN so a read of one shows (two controls: the up's
 relu by `fmaxf`, and the down launched one neuron short).
 
+CUDA also checks Flash Next's looped overlay (`flashnext_loop.cu`, `zig/tests/cuda/contract_flashnext_loop.zig`): the
+streams' RMS norm, the LoRA down and up steps (bf16 and fp32 rows, the up step adding or storing), the workspace entry,
+the cross-pass mixer in place, the shared expert's act rows and their 32-wide sums, and the bf16 widening. The bf16 up
+step and the act sums state why gate 4 cannot tell their sums apart. Four controls launch the real kernels with a planted
+fault: the down step one input short, the up step one rank term short and the norm over one column fewer go red at
+`shapes`; the fp32 add onto the last run's columns goes red at `repeat`.
+
 Metal also checks DeepSeek V4.1's CSA2 attention (`csa2_attn.metal`): decode rows (ring or linear windows) and prompt rows
 (16-key tiles at absolute positions), fp32 and bf16 out, against float64's softmax over the window, the selected rows and
 the sink with the inverse RoPE, and a row's bytes equal across chunk splits and between the two launches (four controls,
@@ -996,8 +1141,10 @@ min(seq, 128) positions up to seq - 1, then -1, as vLLM-ERNIE's `merge_swa_topk`
 with the count of entries a row. The lists must be the host's (`ernie5_5/window.zig`) to the byte, and every row's
 entries, rows told a negative count or one past k included, are rows below seq that ascend to seq - 1 with its picks
 below the window, from a decode row at the first position and deep in context, across seq = 128 and seq = k + 128,
-to prompt chunks and the 1M context's last rows (`ernie5_5-index`; two controls: every row taking all k picks, and
-the window's oldest position dropped).
+to prompt chunks and the 1M context's last rows. Given a stream's page table, the same lists name each position as its
+row on the pool's pages (`window.onPages`: its page's id times the rows a page id steps over, plus its row in the
+page), checked on shuffled ids none of which is 0 (`ernie5_5-index`; three controls: every row taking all k picks,
+the window's oldest position dropped, and the page table ignored).
 
 CUDA also checks ERNIE 5.5's mHC pre side (`ernie5_5/mhc.cu`, `tf_ernie55_mhc_pre`): a row's 24 mixes of its 4 bf16
 streams with fn's float32 rows (a thread's 64 terms in one fma chain, then the warps' butterflies), times ERNIE's mix
@@ -1008,6 +1155,13 @@ GLM's float32-weight finish is: the normed rows, post and comb (`ernie5_5/mhc.zi
 by 8 and below 1e-6, where the mix RMS's eps outweighs sqrt(mean); gate 4 runs pre at 1/2 on one stream, where every
 fp32 sum is exact (`ernie5_5-mhc`; two controls: the plain mix RMS 1 / sqrt(mean + eps), and comb's softmax over a
 column).
+CUDA also checks GigaChat 4's GatedNorm (`gigachat4/gated_norm.cu`, `tf_gc4_gated_norm`), one row a block: the RMSNorm
+times its weight, rounded to bf16, then the row times 2 sigmoid(down(silu(up(row)))) through the 16-wide gate, with
+torch's bf16 roundings after the normed row, up, silu, down and the sigmoid, and the scaled row's. Each output must
+lie in float64's range at those points, where fp32's sums and steps may land (`contract_interval.zig`), at the 37B's
+hidden width (a decode row, a 7-row verify window, 16 and 512-row prompt chunks), q_a (1536) and kv_a (512); gate 4
+runs integer rows whose squares reach 2^20 with the gate's weights zero (`gigachat4-norm`; five controls, each
+leaving one of the five rounding points in fp32).
 
 CUDA also checks ERNIE 5.5's mHC post side (`ernie5_5/mhc.cu`, `tf_ernie55_mhc_post`): a layer's bf16 output x into
 its row's 4 streams, stream o = post[o] x + sum_i comb[i][o] res[i] as vLLM's `mhc_post` forms it, from the product,
@@ -1184,3 +1338,14 @@ Only unsplit prompt calls select K32; fused slices retain the parent K64 tile.
 Each new control launches K32 for its output type at small and production row counts.
 `qmmf-prompt-bench` times the 64-row lane, prompt16, the parent K64 tile and K32 on each Flash Next BF16 shape.
 Measured nvcc 13.0 resources cover both K32 entries on sm_120 and sm_121; later compiler receipts remain pending.
+
+HIP TFQ v6 A8 Hadamard MoE (`quant/tfq6_moe.hip`, group `tfq6`, `launches/tfq6.zig`) registers `tf_tfq6_moe_gu_a8`
+(fused gate, up, and SwiGLU plain/clamp/softcap over `items`/`members`, rejecting gateless `.relu2`) and
+`tf_tfq6_moe_down_a8` (with foreign-expert sentinel zeroing) in both BF16 and FP32 I/O under
+`tf-hip-kernel-contract image tfq6`. `full` deterministically covers all 10 rates `3..12`, multi-expert permuted
+routing (`x_div = 2` on gate+up), Gate 4 FP32 accumulation on both kernels, and BF16/FP32 solo vs batched bit equality
+across `rows = 4`, `9` (`8 + 1` strip), and `11`. Both kernels share wave32 zero-LUT IH-4 SWAR decode, FWHT-128,
+dynamic per-128-block INT8 activation quantization with NaN propagation, `sdot4`/`sudot4` integer dots, and ascending
+per-block FP32 FMA order. `hip_records_tfq6.zig` records Gate 5 usage across all four RDNA chips (`gfx1030`, `gfx1100`,
+`gfx1151`, `gfx1201`), and two planted controls in `contract_controls.hip` (`tf_ctl_tfq6_moe_gu_omit_su`,
+`tf_ctl_tfq6_moe_down_omit_sv`) drop `S_u` or `S_v` calibration and must go red at `shapes`.

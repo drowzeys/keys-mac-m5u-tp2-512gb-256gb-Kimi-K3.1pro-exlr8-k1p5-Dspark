@@ -7,12 +7,10 @@ const rowp = @import("../../core/row_projection.zig");
 const ks = @import("kernel_sources");
 const fused = @import("fused_lane.zig");
 const cfg = @import("config.zig");
-
 const shared = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
 
 /// A buffer and an offset into it.
 pub const Ref = lane.Ref;
-
 const fast: lane.Format = .{ .bits = cfg.widths.fast.bits, .group = cfg.group };
 
 /// One packed linear (members of one width along N); with `y_stride`, it writes columns col.. of a stack's rows.
@@ -26,10 +24,14 @@ pub const Linear = struct {
     y_stride: ?usize = null,
     /// The row path's weights (a chip without tensor units): the checkpoint's arrays as stored.
     raw: ?rowp.Weights = null,
+    /// Opt-in, default off: 8-bit g64 takes the reg kernel (no loader sets it; off keeps main's general unpack).
+    q8_reg: bool = false,
+    exlr8: ?@import("exlr8_types.zig").Weight = null,
 
-    /// The reg kernel's widths (4-, 5-, or 6-bit g64 on whole tiles), reading group sums from the input kernel.
+    /// The reg kernel's widths (4/5/6-bit g64 tiles, 8-bit with q8_reg), reading group sums from the input kernel.
     pub fn reg(x: Linear) bool {
-        return x.format.group == cfg.group and x.n % 32 == 0 and (x.format.bits == 4 or x.format.bits == 5 or x.format.bits == 6);
+        const bits_ok = x.format.bits == 4 or x.format.bits == 5 or x.format.bits == 6 or (x.format.bits == 8 and x.q8_reg);
+        return x.format.group == cfg.group and x.n % 32 == 0 and bits_ok;
     }
 
     /// `rows` of x [rows, k] through a general-unpack pipeline, which takes 16 rows an encode: y's rows y_stride apart.
@@ -55,7 +57,6 @@ pub const Stack = struct {
     n: usize = 0,
     /// gate|up in one run, its rows interleaved in 16-row blocks (gemma_geglu's mode 1); split, gate then up.
     interleaved: bool = false,
-
     pub fn list(s: *const Stack) []const Linear {
         return s.runs[0..s.count];
     }
@@ -63,7 +64,8 @@ pub const Stack = struct {
 
 /// A linear as core/affine_mm reads it (prompt chunks): MLX's words, scales and biases, copied to aligned storage.
 pub const Mlx = struct { w: Ref, s: Ref, b: Ref, n: u32, k: u32, bits: u8 = 4 };
-
+pub const LayerInput = struct { gate: Linear, project: Linear, norm: Ref };
+pub const ModelInput = struct { table: @import("exlr8_types.zig").Lookup, project: Linear, norm: Ref };
 pub const Layer = struct {
     /// q, k, v (k again on global layers, which have none), o, gate, up, down for prompt chunks.
     mlx: [7]Mlx,
@@ -78,6 +80,7 @@ pub const Layer = struct {
     pre_feedforward: Ref,
     post_feedforward: Ref,
     scalar: Ref,
+    ple: ?LayerInput = null,
 };
 
 /// Python's lane_qmm.split_k: K slices fixed by the weight's shape, so every window width keeps one summation order.
@@ -99,17 +102,23 @@ pub fn splitK(geo: cfg.Geometry, n: usize, k: usize) usize {
 pub fn layout(geo: cfg.Geometry, x: Linear) lane.Layout {
     return .{ .n = x.n, .k = x.k, .format = x.format, .sk = splitK(geo, x.n, x.k), .precompute_sums = x.reg(), .reg = x.reg(), .y_stride = x.y_stride };
 }
-
-/// The same kernel with a layer's glue as its prologue (gemma4/fused.metal's TF_FUSE kinds) for one-row windows.
-pub fn fusedLayout(geo: cfg.Geometry, x: Linear, fuse: u8) fused.Layout {
+/// The same kernel with a layer's glue as its prologue (gemma4/fused.metal's TF_FUSE kinds).
+pub fn fusedLayout(geo: cfg.Geometry, x: Linear, fuse: u8, multi: bool) fused.Layout {
     const l = layout(geo, x);
-    return .{ .projection = l, .source = ks.gemma4_fused, .defines = switch (fuse) {
+    var f: fused.Layout = .{ .projection = l, .source = ks.gemma4_fused, .defines = switch (fuse) {
         1 => "#define TF_FUSE 1\n",
         2 => "#define TF_FUSE 2\n",
         else => "#define TF_FUSE 3\n",
     }, .x_rows = if (fuse == 3) 0 else 1, .epilogue = fuse == 2, .threads = if (fuse == 3) 32 * l.sk else 256 };
+    if (multi) {
+        f.row_tile = 16;
+        while (true) : (f.row_tile /= 2) {
+            if (fuse != 3) f.x_rows = f.row_tile;
+            if (f.threadgroupBytes() <= 32768 or f.row_tile == 1) break;
+        }
+    }
+    return f;
 }
-
 pub const Weights = struct {
     /// The geometry's layers first; the rest unset.
     layers: [cfg.max_layers]Layer,
@@ -123,7 +132,7 @@ pub const Weights = struct {
     owned: std.ArrayList(mtl.Buffer) = .empty,
     /// Bytes the row path's aliases save: the per-member copies (`mlxCopy`) main also made without tensor units.
     aliased: u64 = 0,
-
+    ple: ?ModelInput = null,
     pub fn deinit(w: *Weights, gpa: std.mem.Allocator) void {
         for (w.owned.items) |b| b.deinit();
         w.owned.deinit(gpa);
@@ -164,7 +173,6 @@ pub const Stage = struct {
         base: [*]const u8,
         bytes: usize,
         shape: @FieldType(ckpt.Deferred, "shape"),
-
         pub fn host(v: View, comptime T: type) []const T {
             return @as([*]const T, @ptrCast(@alignCast(v.base)))[0 .. v.bytes / @sizeOf(T)];
         }
@@ -199,11 +207,9 @@ pub const Stage = struct {
         s.used = at + d.bytes;
         return .{ .base = s.mem[at..].ptr, .bytes = d.bytes, .shape = d.shape };
     }
-
     pub fn reset(s: *Stage) void {
         s.used = 0;
     }
-
     pub fn deinit(s: *Stage) void {
         s.gpa.free(s.mem);
         s.* = .{ .gpa = s.gpa };
@@ -362,7 +368,7 @@ fn stack(gpa: std.mem.Allocator, device: mtl.Device, r: Src, owned: *std.ArrayLi
     return s;
 }
 
-/// MLX affine words, scales and biases [x.n, x.k] at x's width in the lane layout (reg order at 4/5/6-bit g64).
+/// MLX affine words, scales and biases [x.n, x.k] at x's width in the lane layout (reg order; 8-bit with q8_reg).
 pub fn packArrays(gpa: std.mem.Allocator, device: mtl.Device, owned: *std.ArrayList(mtl.Buffer), geo: cfg.Geometry, words: []const u32, scales: []const u16, biases: []const u16, x: Linear) !Linear {
     if (!device.tensorUnits()) return packRows(gpa, device, owned, words, scales, biases, x);
     const l = layout(geo, x);
@@ -407,6 +413,7 @@ pub fn load(gpa: std.mem.Allocator, device: mtl.Device, c: *const ckpt.Checkpoin
     var w: Weights = undefined;
     w.owned = .empty;
     w.aliased = 0;
+    w.ple = null;
     errdefer w.deinit(gpa);
     var stage = Stage{ .gpa = gpa };
     defer stage.deinit();
@@ -461,7 +468,7 @@ pub const Projections = struct {
     geo: cfg.Geometry,
     follow: ?mtl.ResidencySet.Follow = null,
     list: std.ArrayList(struct { x: Linear, p: lane.Projection }) = .empty,
-    fused_list: std.ArrayList(struct { x: Linear, fuse: u8, p: fused.Projection }) = .empty,
+    fused_list: std.ArrayList(struct { x: Linear, fuse: u8, multi: bool, p: fused.Projection }) = .empty,
     /// The row path's tiles (a chip without tensor units): the simdgroup matrices at any width.
     row_simd: ?rowp.simd_bits.Pipelines = null,
     fn same(a: Linear, b: Linear) bool {
@@ -475,11 +482,11 @@ pub const Projections = struct {
         if (ps.follow) |f| mtl.resident.fields.apply(&p, f, true);
         return p;
     }
-    pub fn getFused(ps: *Projections, gpa: std.mem.Allocator, device: mtl.Device, x: Linear, fuse: u8) !fused.Projection {
-        for (ps.fused_list.items) |v| if (same(v.x, x) and v.fuse == fuse) return v.p;
-        const p = try fused.Projection.init(gpa, device, fusedLayout(ps.geo, x, fuse));
+    pub fn getFused(ps: *Projections, gpa: std.mem.Allocator, device: mtl.Device, x: Linear, fuse: u8, multi: bool) !fused.Projection {
+        for (ps.fused_list.items) |v| if (same(v.x, x) and v.fuse == fuse and v.multi == multi) return v.p;
+        const p = try fused.Projection.init(gpa, device, fusedLayout(ps.geo, x, fuse, multi));
         errdefer p.deinit();
-        try ps.fused_list.append(gpa, .{ .x = x, .fuse = fuse, .p = p });
+        try ps.fused_list.append(gpa, .{ .x = x, .fuse = fuse, .multi = multi, .p = p });
         return p;
     }
     /// The row path's tiles, built once (a chip without tensor units).

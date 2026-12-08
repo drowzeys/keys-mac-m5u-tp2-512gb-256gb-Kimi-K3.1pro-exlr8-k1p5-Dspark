@@ -36,6 +36,7 @@ test "draft sources: CUDA GLM distinguishes its checkpoint head from loaded DFla
     b.mtp_confidence = null;
     b.costs = null;
     e.mtp = false;
+    e.m.priced_windows = false;
     e.drafter = null;
     try check(b.facts(), null, false, false);
     e.mtp = true;
@@ -84,6 +85,7 @@ test "draft sources: CUDA Gemma, Spark, Kolibri and Dory have copy windows and n
 test "draft sources: CUDA loaders identify their actual external draft implementations" {
     const q = @import("qwen35");
     var qd: q.draft.Draft = undefined;
+    qd.gather_vec = null;
     var qm: q.mtp.Mtp = undefined;
     const g = @import("gemma4_cuda");
     var gd: g.dflash.Drafter = undefined;

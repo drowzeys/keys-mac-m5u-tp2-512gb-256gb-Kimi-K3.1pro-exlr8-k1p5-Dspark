@@ -2,6 +2,9 @@
 pub const checkpoint = @import("src/core/checkpoint.zig");
 pub const rope_yarn = @import("src/core/rope_yarn.zig");
 pub const gguf = @import("src/core/gguf.zig");
+pub const dflash_checkpoint = @import("src/core/dflash_checkpoint.zig");
+pub const dflash_affine = @import("src/core/dflash_affine.zig");
+pub const dflash_projection = @import("src/core/dflash_projection.zig");
 pub const checkpoint_metal = @import("src/core/checkpoint_metal.zig");
 pub const safetensors = @import("src/core/safetensors.zig");
 /// The shard file cache checkpoint_metal.zig reaches through `core`, as the engine's own core exports it.
@@ -51,3 +54,6 @@ pub const tree_commit_gpu = @import("tree_commit_gpu");
 pub const tree_slots = @import("src/core/tree_slots.zig");
 pub const recurrent_workspace = @import("src/core/recurrent_workspace.zig");
 pub const sensenova_loop = @import("src/families/sensenova_loop/sensenova_loop.zig");
+pub const exlr8 = @import("src/core/exlr8.zig");
+pub const exlr8_projection = @import("src/core/exlr8_projection.zig");
+pub const exlr8_dense_gpu = @import("src/core/exlr8_dense_gpu.zig");

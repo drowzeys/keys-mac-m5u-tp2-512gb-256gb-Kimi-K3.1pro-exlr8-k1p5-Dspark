@@ -32,8 +32,11 @@ test {
     _ = @import("cuda_attention.zig");
     _ = @import("cuda_prompt.zig");
     _ = @import("cuda_prompt_coop.zig");
+    _ = @import("cuda_merge_wide.zig");
     _ = @import("cuda_prompt_tail.zig");
     _ = @import("cuda_solo.zig");
+    _ = @import("cuda_prefill_merge.zig");
+    _ = @import("cuda_mlp_seg.zig");
     _ = @import("cuda_forward.zig");
     _ = engine;
     _ = @import("cuda_modelopt.zig");
@@ -135,3 +138,6 @@ test {
 test {
     _ = @import("cuda_prefill_adapter_test.zig");
 }
+
+pub const exlr8 = @import("cuda_exlr8.zig");
+pub const exlr8_weights = @import("cuda_exlr8_weights.zig");

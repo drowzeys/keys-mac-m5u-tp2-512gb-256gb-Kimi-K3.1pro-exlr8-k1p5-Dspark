@@ -65,11 +65,9 @@ const ink = @import("inkling2");
 const contract = core.contract;
 const g = contract.gates;
 const kk = cuda.kernels;
-
 const images = struct {
     pub const controls align(16) = @embedFile("fatbin_contract_controls").*;
 };
-
 /// Gates 1-4 on every registered CUDA kernel and each control at its own gate, then gate 5; `args`: contract_shard.zig.
 pub fn run(gpu: check.Gpu, args: []const [:0]const u8) !void {
     const opt = try @import("contract_shard.zig").parse(gpu.gpa, args);
@@ -79,7 +77,6 @@ pub fn run(gpu: check.Gpu, args: []const [:0]const u8) !void {
     const t = try registered(gpu, opt, &t0, &listed);
     try @import("contract_finish.zig").run(gpu, opt, t, listed, t0);
 }
-
 // The registered owners and modules end here, before the standalone suites allocate their working sets.
 fn registered(gpu: check.Gpu, opt: @import("contract_shard.zig").Options, t0: *i96, listed: *usize) !g.Tally {
     const a = gpu.gpa;
@@ -268,6 +265,8 @@ fn registered(gpu: check.Gpu, opt: @import("contract_shard.zig").Options, t0: *i
     for ([_]cuda.qmmf.Mode{ .fp8, .bf16, .bf16 }, [_]cuda.qmmf.Out{ .bf16, .bf16, .f32 }, narrow[narrow.len - 3 ..]) |mode, out, *m| m.* = .{ .rig = .{ .gpu = gpu, .s = s }, .lane = &lane, .mode = mode, .clusters = true, .out_kind = out, .prompt = &prompt };
     defer for (&narrow) |*m| m.deinit();
     for (&narrow) |*m| try kernels.append(a, m.kernel());
+    var smallm = try @import("contract_prompt16_smallm.zig").Smallm.init(a, &kernels, cap, sms, gpu, s, &lane, &prompt, mods[5]);
+    defer smallm.deinit();
     var rank = rank_k.Rank{ .rig = .{ .gpu = gpu, .s = s }, .sum = &rank_sum };
     defer rank.deinit();
     try kernels.append(a, rank.kernel());
@@ -455,7 +454,7 @@ fn registered(gpu: check.Gpu, opt: @import("contract_shard.zig").Options, t0: *i
     for (&combines) |*x| try kernels.append(a, x.kernel());
     var dense_fns = try cuda.dense_rows.DenseRows.load(gpu.d);
     defer dense_fns.unload();
-    var denses: [moe_k.dense_tiles.len]moe_k.DenseRows = undefined;
+    var denses: [moe_k.dense_entries]moe_k.DenseRows = undefined;
     for (&denses, 0..) |*x, i| x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .tile = i, .g = &dense_fns };
     defer for (&denses) |*x| x.deinit();
     for (&denses) |*x| try kernels.append(a, x.kernel());
@@ -482,12 +481,9 @@ fn registered(gpu: check.Gpu, opt: @import("contract_shard.zig").Options, t0: *i
     for (std.enums.values(fact_k.Kind), &facts) |kind, *m| m.* = .{ .rig = .{ .gpu = gpu, .s = s }, .kind = kind, .lane = flane, .prompt = fprompt, .fold = ffold, .sum = try batch.function("fn_sum_slices") };
     defer for (&facts) |*m| m.deinit();
     for (&facts) |*m| try kernels.append(a, m.kernel());
-    var route = try cuda.route_rows.RouteRows.load(gpu.d);
-    defer route.unload();
-    var routes: [3]route_k.Logits = undefined;
-    for (std.enums.values(route_k.Kind), &routes) |kind, *r| r.* = .{ .rig = .{ .gpu = gpu, .s = s }, .kind = kind, .route = &route };
-    defer for (&routes) |*r| r.deinit();
-    for (&routes) |*r| try kernels.append(a, r.kernel());
+    var route: route_k.Set = .{};
+    defer route.deinit();
+    try route.add(gpu, s, &kernels);
     var rows_mod = try cuda.Module.load(gpu.d, kk.experts_rows);
     defer rows_mod.unload();
     var fexp_mod = try cuda.Module.load(gpu.d, kk.flashnext_fexp);
@@ -588,11 +584,14 @@ fn registered(gpu: check.Gpu, opt: @import("contract_shard.zig").Options, t0: *i
     };
     defer for (&ink2_dflash2_probes) |*probe| probe.deinit();
     for (&ink2_dflash2_probes) |*probe| try kernels.append(a, probe.kernel());
-
     const families = try @import("contract_family_sets.zig").Sets.init(gpu, s, a, &kernels, &affine4, cap);
     defer families.deinit();
     // int4's gates are family registrations, so `kernel-contract int4` selects them; the skipped-slot check is not one
     const int4 = try @import("contract_int4_run.zig").Set.init(gpu, s, a, &kernels);
     defer int4.deinit();
+    const gemma_exlr8 = try @import("contract_gemma_exlr8.zig").Suite.create(a, gpu, s, &kernels);
+    defer gemma_exlr8.destroy();
+    const exlr8_v4 = try @import("contract_exlr8_v4.zig").Suite.create(a, gpu, s, &kernels);
+    defer exlr8_v4.destroy();
     return @import("contract_after.zig").gates(gpu, &kernels, opt, t0, listed);
 }

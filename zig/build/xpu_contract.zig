@@ -52,6 +52,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     audit.addDirectoryArg(files.getDirectory());
     b.step("xpu-kernel-contract-limits", "Every registered XPU launch against the BMG card and its compiled images (no GPU)").dependOn(&audit.step);
     runner(b, target, optimize, ocloc, device, prebuilt);
+    @import("xe2_dpas.zig").steps(b, target, optimize, ocloc, device);
 }
 
 /// The device runner: gates 1 to 4 and gate 5 live on a card, with the images linked in; `prebuilt` is -Dxpu-images.
@@ -67,12 +68,15 @@ pub fn runner(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     xpu.addImport("core", core);
 
     const files = b.addWriteFiles();
+    // one inventory for generation, the prebuilt copy and the embedded module: a mismatch fails a host test
+    const embedded = [_][]const u8{ "glue", "tp", "decode", "contract_attn_upstream", "contract_merge_upstream", "contract_controls", "contract_gate_controls", "flashnext_fp8", "flashnext35_gdnexact", "inkling2_attention", "contract_inkling2_upstream", "contract_inkling2_controls", "contract_probe", "contract_inkling2_prep_rsqrt", "contract_inkling2_prep_sqrt" };
     if (prebuilt) |dir| {
-        for ([_][]const u8{ "glue", "tp", "contract_controls", "contract_gate_controls", "decode", "contract_attn_upstream", "contract_merge_upstream", "flashnext_fp8" }) |name| {
+        for (embedded) |name| {
             _ = files.addCopyFile(.{ .cwd_relative = b.fmt("{s}/{s}.bin", .{ dir, name }) }, b.fmt("{s}.bin", .{name}));
         }
     } else {
         _ = files.addCopyFile(flashnextFp8(b, ocloc, device), "flashnext_fp8.bin");
+        _ = files.addCopyFile(flashnextGdnExact35(b, ocloc, device), "flashnext35_gdnexact.bin");
         const opts = "-cl-std=CL3.0 -cl-intel-256-GRF-per-thread";
         const glue = b.addSystemCommand(&.{ ocloc, "compile", "-q", "-file" });
         glue.addFileArg(b.path("zig/kernels/xpu/qwen27/glue.cl"));
@@ -93,7 +97,8 @@ pub fn runner(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
             const dir = run.addOutputDirectoryArg(b.fmt("ocloc-{s}-run", .{pair[0]}));
             _ = files.addCopyFile(dir.path(b, b.fmt("{s}.bin", .{pair[0]})), b.fmt("{s}.bin", .{pair[0]}));
         }
-        for (contract_images[0..3]) |src| {
+        for (contract_images) |src| {
+            if (std.mem.eql(u8, src.name, "contract_gate_controls")) continue; // built with the other controls above
             _ = files.addCopyFile(object(b, ocloc, device, src), b.fmt("{s}.bin", .{src.name}));
         }
     }
@@ -106,6 +111,13 @@ pub fn runner(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         \\pub const controls align(8) = @embedFile("contract_controls.bin").*;
         \\pub const gate_controls align(8) = @embedFile("contract_gate_controls.bin").*;
         \\pub const flashnext_fp8 align(8) = @embedFile("flashnext_fp8.bin").*;
+        \\pub const flashnext35_gdnexact align(8) = @embedFile("flashnext35_gdnexact.bin").*;
+        \\pub const inkling2 align(8) = @embedFile("inkling2_attention.bin").*;
+        \\pub const inkling2_upstream align(8) = @embedFile("contract_inkling2_upstream.bin").*;
+        \\pub const inkling2_controls align(8) = @embedFile("contract_inkling2_controls.bin").*;
+        \\pub const contract_probe align(8) = @embedFile("contract_probe.bin").*;
+        \\pub const contract_inkling2_prep_rsqrt align(8) = @embedFile("contract_inkling2_prep_rsqrt.bin").*;
+        \\pub const contract_inkling2_prep_sqrt align(8) = @embedFile("contract_inkling2_prep_sqrt.bin").*;
     ), .target = target, .optimize = optimize });
     const exe = b.addExecutable(.{ .name = "tf-xpu-contract-run", .root_module = b.createModule(.{
         .root_source_file = b.path("zig/tests/xpu/contract_run.zig"),
@@ -117,8 +129,19 @@ pub fn runner(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
             .{ .name = "xpu", .module = xpu },
             .{ .name = "ze", .module = ze },
             .{ .name = "xpu_contract_images", .module = images },
+            .{ .name = "inkling2_xpu", .module = b.createModule(.{ .root_source_file = b.path("zig/src/families/inkling2/xpu_attention.zig"), .target = target, .optimize = optimize }) },
         },
     }) });
+    // the inventory's structural check: what the module embeds is exactly what both branches copy
+    const inventory_options = b.addOptions();
+    inventory_options.addOption([]const []const u8, "embeds", &embedded);
+    const inventory_test = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/xpu/contract_images_inventory.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "xpu_contract_inventory_options", .module = inventory_options.createModule() }},
+    }) });
+    b.step("test-xpu-contract-inventory-host", "The XPU contract image inventory matches its generation, prebuilt copy and embedding").dependOn(&b.addRunArtifact(inventory_test).step);
     b.step("tf-xpu-contract-run", "Build the XPU kernel-contract runner: gates 1 to 4 and gate 5 live on a card").dependOn(&b.addInstallArtifact(exe, .{}).step);
     const run = b.addRunArtifact(exe);
     b.step("xpu-contract-run", "Run the XPU kernel contract on this card (tf-xpu-contract-run [--device N])").dependOn(&run.step);
@@ -137,21 +160,43 @@ pub fn flashnextFp8(b: *std.Build, ocloc: []const u8, device: []const u8) std.Bu
     return run.addOutputDirectoryArg("ocloc-flashnext_fp8").path(b, "flashnext_fp8.bin");
 }
 
-const Source = struct { name: []const u8, path: []const u8 };
+pub fn flashnextGdnExact35(b: *std.Build, ocloc: []const u8, device: []const u8) std.Build.LazyPath {
+    const dir = "zig/kernels/xpu/flashnext";
+    const opts = "-cl-std=CL3.0 -cl-intel-128-GRF-per-thread -DFN_SHAPE_35";
+    const run = b.addSystemCommand(&.{ ocloc, "compile", "-q", "-file" });
+    run.addFileArg(b.path(dir ++ "/fn_gdn_exact.cl"));
+    run.addArgs(&.{ "-device", device, "-options", opts, "-output_no_suffix", "-output", "flashnext35_gdnexact", "-out_dir" });
+    run.setCwd(b.path("."));
+    return run.addOutputDirectoryArg("ocloc-flashnext35_gdnexact").path(b, "flashnext35_gdnexact.bin");
+}
+
+const Source = struct { name: []const u8, path: []const u8, inputs: []const []const u8 = &.{}, options: []const u8 = "" };
+
+/// OpenCL's correctly rounded fp32 `/` and sqrt, for the Inkling 2 images: a quotient's host model is plain IEEE f32.
+const cr = " -cl-fp32-correctly-rounded-divide-sqrt";
+
+const ink2 = "zig/kernels/xpu/inkling2/";
 const contract_images = [_]Source{
-    .{ .name = "decode", .path = "zig/kernels/xpu/qwen27/decode.cl" },
+    .{ .name = "decode", .path = "zig/kernels/xpu/qwen27/decode.cl", .inputs = &.{"zig/kernels/xpu/qwen27/decode_prefix.cl"} },
     .{ .name = "contract_attn_upstream", .path = "zig/kernels/xpu/contract_attn_upstream.cl" },
     .{ .name = "contract_merge_upstream", .path = "zig/kernels/xpu/contract_merge_upstream.cl" },
     .{ .name = "contract_gate_controls", .path = "zig/kernels/xpu/contract_gate_controls.cl" },
+    .{ .name = "inkling2_attention", .path = ink2 ++ "attention.cl", .inputs = &.{ ink2 ++ "attention_common.h", ink2 ++ "attention_body.h" }, .options = cr },
+    .{ .name = "contract_inkling2_upstream", .path = "zig/kernels/xpu/contract_inkling2_upstream.cl", .inputs = &.{"zig/kernels/xpu/contract_inkling2_upstream_body.cl"}, .options = cr },
+    .{ .name = "contract_inkling2_controls", .path = "zig/kernels/xpu/contract_inkling2_controls.cl", .inputs = &.{ ink2 ++ "attention_common.h", ink2 ++ "attention_body.h" }, .options = cr },
+    .{ .name = "contract_probe", .path = "zig/kernels/xpu/contract_probe.cl", .inputs = &.{ ink2 ++ "attention.cl", ink2 ++ "attention_common.h", ink2 ++ "attention_body.h" }, .options = cr },
+    .{ .name = "contract_inkling2_prep_rsqrt", .path = "zig/kernels/xpu/contract_inkling2_prep_controls.cl", .inputs = &.{ ink2 ++ "attention.cl", ink2 ++ "attention_common.h", ink2 ++ "attention_body.h" }, .options = cr ++ " -DFAULT_RSQRT" },
+    .{ .name = "contract_inkling2_prep_sqrt", .path = "zig/kernels/xpu/contract_inkling2_prep_controls.cl", .inputs = &.{ ink2 ++ "attention.cl", ink2 ++ "attention_common.h", ink2 ++ "attention_body.h" }, .options = cr ++ " -DFAULT_SQRT" },
 };
 
 fn object(b: *std.Build, ocloc: []const u8, device: []const u8, src: Source) std.Build.LazyPath {
     const run = b.addSystemCommand(&.{ ocloc, "compile", "-q", "-file" });
     run.addFileArg(b.path(src.path));
-    const opts = "-cl-std=CL3.0 -cl-intel-256-GRF-per-thread -I zig/kernels/xpu/qwen27";
-    run.addArgs(&.{ "-device", device, "-options", opts, "-output_no_suffix", "-output", src.name, "-out_dir" });
+    const opts = "-cl-std=CL3.0 -cl-intel-256-GRF-per-thread -I zig/kernels/xpu/qwen27 -I zig/kernels/xpu/inkling2 -I zig/kernels/xpu";
+    run.addArgs(&.{ "-device", device, "-options", b.fmt("{s}{s}", .{ opts, src.options }), "-output_no_suffix", "-output", src.name, "-out_dir" });
     run.setCwd(b.path("."));
     run.addFileInput(b.path("zig/kernels/xpu/qwen27/shape.h"));
+    for (src.inputs) |input| run.addFileInput(b.path(input));
     const dir = run.addOutputDirectoryArg(b.fmt("ocloc-contract-{s}", .{src.name}));
     return dir.path(b, b.fmt("{s}.bin", .{src.name}));
 }

@@ -84,6 +84,8 @@ pub fn identity(h: *Host, io: std.Io, a: Allocator, dir: []const u8, drafter: ?[
     try @import("sys").file_identity.current(&w, a, io);
     try disk_identity.checkpoint(&w, a, io, dir);
     if (drafter) |d| try disk_identity.checkpoint(&w, a, io, d);
+    // one EXLR8 folder serves each stored width; its weights live under dense/, outside the checkpoint hash
+    if (h.model.exlr8_variant_tag != 0) w.update(std.mem.asBytes(&h.model.exlr8_variant_tag));
     const p = try probe(h, io);
     const words = [_]u64{ q.disk.sourceHash(), @intFromBool(h.model.device.tensorUnits()), @intFromBool(h.model.ane != null), @intFromBool(h.draft != null), p.hash };
     // a state written with the MTP head holds its keys and values too, so it is read only with the head
@@ -142,7 +144,7 @@ pub fn attach(h: *Host, io: std.Io, a: Allocator, o: Learn, steering: ?*const ap
 }
 
 /// --learn-conversations' settings, as the server read them (--spill-gib's too, and --checkpoint-slots beside them).
-pub const Learn = struct { root: []const u8, dir: []const u8, drafter: ?[]const u8, cap: u64, floor: u64, daily: u64, spill: rows.Spill = .off, slots: ?usize = null, max_age_s: u64 = 0 };
+pub const Learn = struct { root: []const u8, dir: []const u8, drafter: ?[]const u8, cap: u64, floor: u64, daily: u64, reclaim_others: bool = false, spill: rows.Spill = .off, slots: ?usize = null, max_age_s: u64 = 0 };
 
 /// Extend a probe identity with the ANE columns and the chunk height; another chunk height starts cold.
 pub fn withPolicy(legacy: u64, h: anytype) u64 {

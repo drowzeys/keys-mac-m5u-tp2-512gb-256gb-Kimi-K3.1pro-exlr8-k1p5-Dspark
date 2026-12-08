@@ -9,6 +9,7 @@ pub fn Gpu(comptime C: type) type {
     const Tensor = Scratch.Tensor;
     const Routed = if (@hasDecl(C, "tfq5")) @import("cuda_experts.zig").Experts(C) else void;
     const Tfp6 = if (@hasDecl(C, "tfq6")) @import("cuda_tfq6_experts.zig").Experts(C) else void;
+    const Exlr8 = if (@hasDecl(C, "exlr8")) @import("cuda_exlr8.zig").Experts(C) else void;
     const Projection = core.weight_only_cuda_adapter(core.weight_only, C);
     const Activation = core.hc_activation_cuda_adapter(core.hc_activation, C);
     const Pointwise = core.hc_pointwise_cuda_adapter(core.hc_pointwise, C);
@@ -20,9 +21,11 @@ pub fn Gpu(comptime C: type) type {
         const Self = @This();
         pub const Storage = B;
         pub const kind: @import("native_admission.zig").Backend = .cuda;
+        pub const projection_rows = core.weight_only.max_rows; // Ops.project slices longer calls
         pub const Images = struct { projection: []const u8, hc_scalar: []const u8, hc: []const u8, gdn: []const u8, attention: []const u8, batch: []const u8, ple: []const u8 };
         experts: ?Routed = null,
         tfp6: ?Tfp6 = null,
+        exlr8: ?Exlr8 = null,
         backend: *B,
         c: *const cfg.Config,
         rounding: core.hc_pointwise.Rounding,
@@ -33,8 +36,12 @@ pub fn Gpu(comptime C: type) type {
         gdn: ?Gdn = null,
         attention: ?Attention = null,
         lexical: ?Ple = null,
+        /// TF_PLE_READAHEAD: advise the pages of a window's PLE rows before reading them (0 turns it off; default on).
+        ple_readahead: bool = true,
         rope: ?C.DeviceBuffer = null,
         trace: ?@import("node_trace.zig").Sink(B) = null,
+        profile: ?@import("profile.zig").Profile = null,
+        marks: ?[2]C.Event = null, // TF_QWEN4_PROFILE's part start and end on the inference stream
         pub fn load(a: std.mem.Allocator, b: *B, c: *const cfg.Config, p: *cfg.Problem, images: Images, rounding: core.hc_pointwise.Rounding) !Self {
             try b.enter();
             if (b.stream.d != b.driver) return error.Qwen4DeviceContext;
@@ -68,10 +75,14 @@ pub fn Gpu(comptime C: type) type {
             if (Routed == void) return error.Qwen4RoutedLayer;
             g.experts = try Routed.load(a, io, dir, g, rows, p);
         }
+        pub fn loadExlr8(g: *Self, a: std.mem.Allocator, source: *const @import("exlr8_experts.zig").Source) !void {
+            if (Exlr8 == void) return error.Qwen4RoutedLayer;
+            g.exlr8 = try Exlr8.load(a, g, source);
+        }
         pub fn usesTfp6(_: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
             return Tfp6 != void and @import("cuda_tfq6_pack.zig").marked(io, dir);
         }
-        pub fn tfp6Bytes(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const cfg.Config, rows: usize, p: *cfg.Problem) !usize {
+        pub fn tfp6Bytes(_: anytype, a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const cfg.Config, rows: usize, p: *cfg.Problem) !usize {
             if (Tfp6 == void) return error.Qwen4RoutedLayer;
             return Tfp6.bytes(a, io, dir, c, rows, p);
         }
@@ -85,12 +96,15 @@ pub fn Gpu(comptime C: type) type {
             try packed_experts.shared(g, layer, x, acts, out);
         }
         pub fn expertsForward(g: *Self, layer: usize, x: Tensor, logits: Tensor, shared_gate: Tensor, shared: Tensor, picks: Tensor, weights: Tensor, acts: Tensor, expert_out: Tensor, y: Tensor) !void {
+            if (Exlr8 != void) if (g.exlr8) |*v|
+                return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
             if (Tfp6 != void) if (g.tfp6) |*v|
                 return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
             if (Routed == void) return error.Qwen4RoutedLayer;
             try g.experts.?.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
         }
         fn drop(g: *Self) void {
+            if (Exlr8 != void) if (g.exlr8) |*e| e.deinit();
             if (Routed != void) if (g.experts) |*e| e.deinit();
             if (Tfp6 != void) if (g.tfp6) |*e| e.deinit();
             inline for (.{ "lexical", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.module.unload();
@@ -99,6 +113,7 @@ pub fn Gpu(comptime C: type) type {
                 k.attention.unload();
             }
             if (g.rope) |b| g.backend.release(b);
+            if (g.marks) |*m| for (m) |*e| e.deinit();
             g.* = undefined;
         }
         pub fn close(g: *Self) !void {
@@ -112,6 +127,28 @@ pub fn Gpu(comptime C: type) type {
             try g.backend.enter();
         }
         pub fn submit(_: *Self) !void {}
+        pub fn profileNow(_: *Self) f64 {
+            const c = @import("sys").c;
+            var ts: c.timespec = undefined;
+            if (c.clock_gettime(c.CLOCK.MONOTONIC, &ts) != 0) return 0;
+            return @as(f64, @floatFromInt(ts.sec)) + @as(f64, @floatFromInt(ts.nsec)) * 1e-9;
+        }
+        /// TF_QWEN4_PROFILE only: a timing event where a part's launches begin.
+        pub fn profileStart(g: *Self) !void {
+            if (g.marks == null) {
+                var start = try C.Event.init(g.backend.driver, true);
+                errdefer start.deinit();
+                g.marks = .{ start, try C.Event.init(g.backend.driver, true) };
+            }
+            try g.marks.?[0].record(g.backend.stream);
+        }
+        /// TF_QWEN4_PROFILE only: the part's stream seconds, after waiting for its last launch.
+        pub fn profileCut(g: *Self) !f64 {
+            const m = g.marks orelse return error.Qwen4ProfileStart;
+            try m[1].record(g.backend.stream);
+            try m[1].synchronize();
+            return @as(f64, try C.Event.elapsedMs(m[0], m[1])) * 1e-3;
+        }
         pub fn discard(_: *Self) void {}
         fn view(comptime V: type, t: *const Tensor) !V {
             return .{ .buffer = &t.buffer, .offset = t.offset, .len = try t.bytes() };

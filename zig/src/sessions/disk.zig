@@ -121,6 +121,8 @@ pub const Stats = struct {
     bytes_written: u64 = 0,
     bytes_read: u64 = 0,
     bad: u64 = 0,
+    /// files of another format version a restart left on disk unread
+    old_format: u64 = 0,
     evicted: u64 = 0,
 };
 
@@ -214,7 +216,9 @@ pub const Disk = struct {
         }
         for (src.blobs) |b| try segs.append(d.gpa, .{ .name = format.segName(b.name), .kind = .blob, .family = 0, .nbytes = b.bytes.len, .chunk = cap });
         const head: Head = .{ .key = src.key, .base = src.base orelse @splat(0), .compat = d.opts.compat, .tag = src.tag, .kind = src.kind, .page = src.page, .world = d.opts.world, .rank = d.opts.rank, .first_page = src.first_page, .npages = src.npages, .nseg = 0, .ndigest = 0, .pos = src.pos };
-        return Layout.build(d.gpa, head, segs.items);
+        var lay = try Layout.build(d.gpa, head, segs.items);
+        lay.head.charge = @import("disk_charge.zig").charge(src, d.opts.world, lay.head.total);
+        return lay;
     }
 
     /// Writes an entry's file streamed (the pump copies pages to staging, lanes hash and write); returns its bytes.
@@ -437,10 +441,9 @@ pub const Disk = struct {
         }
     };
 
-    /// Indexes the directory on restart: drops .tmp and bad files, checks ids, registers bases before their deltas.
+    /// Indexes the directory on restart: drops .tmp and bad files, keeps other versions' unread, bases before deltas.
     pub fn scan(d: *Disk, out: *std.ArrayList(Found)) !void {
         if (@import("builtin").os.tag != .linux) return error.UnsupportedPlatform;
-        if (d.opts.world > 1) return error.SplitReconcileUnsupported;
         var it = d.dir.iterate();
         var nb: [48]u8 = undefined;
         while (try it.next(d.io)) |ent| {
@@ -453,13 +456,13 @@ pub const Disk = struct {
                 continue;
             }
             if (!std.mem.endsWith(u8, name, ".tfs")) continue;
-            const f = d.found(name) catch {
-                d.stats.bad += 1;
-                _ = linux.unlinkat(d.dir.handle, name, 0);
+            const f = d.found(name) catch |err| {
+                @import("disk_refuse.zig").refused(d, name, err);
                 continue;
             };
             try out.append(d.gpa, f);
         }
+        if (d.stats.old_format > 0) std.log.warn("sessions: {d} files of another session format kept unread; delete them to free the space", .{d.stats.old_format});
         std.mem.sort(Found, out.items, {}, Found.older);
         var i: usize = 0;
         while (i < out.items.len) {
@@ -473,7 +476,15 @@ pub const Disk = struct {
                 _ = out.orderedRemove(i);
                 continue;
             }
-            _ = try d.add(f.head.key, base, f.head.tag, f.head.kind, f.head.pos, f.head.first_page, f.head.npages, f.size, f.size);
+            const charged = @import("disk_charge.zig").chargeHead(&f.head, f.size) catch {
+                d.stats.bad += 1;
+                var kb: [48]u8 = undefined;
+                _ = linux.unlinkat(d.dir.handle, fileName(f.head.key, "tfs", &kb), 0);
+                d.gpa.free(f.ids);
+                _ = out.orderedRemove(i);
+                continue;
+            };
+            _ = try d.add(f.head.key, base, f.head.tag, f.head.kind, f.head.pos, f.head.first_page, f.head.npages, f.size, charged);
             i += 1;
         }
     }
@@ -519,6 +530,13 @@ pub const Disk = struct {
         const r = &d.recs.items[id];
         if (r.older != none) d.recs.items[r.older].newer = r.newer else d.oldest = r.newer;
         if (r.newer != none) d.recs.items[r.newer].older = r.older else d.newest = r.older;
+    }
+
+    /// Moves a single file to the newest LRU slot so split ranks share one eviction order after reconcile.
+    pub fn reorder(d: *Disk, key: Digest) void {
+        const id = d.by_key.get(key) orelse return;
+        d.unlink(id);
+        d.link(id);
     }
 
     /// Marks a file (and its bases) used now: O(chain).

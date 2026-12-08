@@ -13,6 +13,7 @@ pub const Config = struct {
     allowed_controls: ?@import("drama_allow.zig").Policy = null,
     redraw: @import("speech_redraw.zig").Policy = .{},
     sse_keepalive_s: f64 = 15,
+    sse_keepalive_delta: bool = false, // TF_SSE_KEEPALIVE_DELTA=1: a chat stream's keepalive is an empty content delta
     served_name: []const u8,
     model_dir: []const u8 = "",
     /// Verified release tokenizer bytes, owned by the text arena for this serve.
@@ -86,6 +87,8 @@ pub const Config = struct {
     /// --handover (#2349): the four handover routes exist; refused at startup without the disk cache.
     handover: bool = false,
     confidential: bool = false, // --confidential: Responses are stateless, nothing kept for a later read
+    /// --confidential-keep-seconds: the most a request's ``keep_seconds`` may ask (0: the field is refused).
+    confidential_keep_seconds: u32 = 0,
     timeouts: http_conn.Timeouts = .{},
     max_connections: u32 = @import("http_admission.zig").default_limit,
     /// --max-connections-per-address, --trusted-proxy: one address's share from three quarters full.
@@ -98,4 +101,9 @@ pub const Config = struct {
     environ: ?*const std.process.Environ.Map = null,
     /// TENSORFOLD_TOOL_ID_KEY_FILE's key (tool_id_key.zig), which `Server.init` takes and zeroes; null: a random key.
     tool_id_key: ?*@import("ids.zig").Key = null,
+    /// The bounded async video store: retained artifact bytes, finished-job TTL and queue depth.
+    video_store_mib: u64 = 512,
+    video_ttl_seconds: u64 = 3600,
+    video_max_jobs: u32 = 32,
+    video_queue_depth: u32 = 4,
 };

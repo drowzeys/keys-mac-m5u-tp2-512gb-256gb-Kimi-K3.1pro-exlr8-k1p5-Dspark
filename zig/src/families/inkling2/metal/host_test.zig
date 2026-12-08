@@ -5,6 +5,7 @@ test {
     _ = @import("attention_test.zig");
     _ = @import("relbias_test.zig");
     _ = @import("explain_test.zig");
+    _ = @import("commit_test.zig");
     _ = @import("dense_tail_test.zig");
     _ = @import("glue_test.zig");
     _ = @import("experts_test.zig");
@@ -36,8 +37,11 @@ test {
     _ = @import("tree_test.zig");
     _ = @import("tfq3.zig");
     _ = @import("tfq3_test.zig");
+    _ = @import("visit_dense_test.zig");
+    _ = @import("gate_roles_test.zig");
 }
 
 test {
     if (builtin.os.tag.isDarwin()) _ = @import("relbias_gpu_test.zig");
+    if (builtin.os.tag.isDarwin()) _ = @import("argmax_gpu_test.zig");
 }

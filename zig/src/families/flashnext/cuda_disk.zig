@@ -95,7 +95,8 @@ pub fn View(comptime F: type) type {
 
         /// A state from a stream that did not draft lacks the head's rows this server's parts name: it stays off disk.
         pub fn whole(c: *const Target, st: *const State) bool {
-            return st.head == (c.head != null) and st.rank_id == 0 and st.heads.eql(.full);
+            // a state with --loop-adapter's extra slots has no disk image (partsOf names the model's own layers)
+            return st.head == (c.head != null) and st.rank_id == 0 and st.heads.eql(.full) and std.meta.eql(st.extra, snap.no_extra);
         }
 
         /// What else the states depend on: whether the MTP head's rows are part of them.
@@ -127,8 +128,8 @@ pub fn policyOf(c: anytype) [13]u64 {
         e.busy_chunk,
         // TF_FLASHNEXT_GDN_FUSED, and TF_FLASHNEXT_GDN_CHAIN_TPR in bit 1 (unset leaves the key as it was)
         @intFromBool(f.gdn_fused) | @as(u64, @intFromBool(f.gdn_chain_tpr)) << 1,
-        // TF_FLASHNEXT_HC_FUSE, and TF_FLASHNEXT_READOUT_FUSED in bit 1
-        @intFromBool(f.hc_fuse) | @as(u64, @intFromBool(f.readout_fused)) << 1,
+        // TF_FLASHNEXT_HC_FUSE, TF_FLASHNEXT_READOUT_FUSED in bit 1, TF_FLASHNEXT_TFQ3_MMA in bit 2
+        @intFromBool(f.hc_fuse) | @as(u64, @intFromBool(f.readout_fused)) << 1 | @as(u64, @intFromBool(f.tfq3_mma)) << 2,
         @intFromBool(f.in_pass),
         f.readout_rows,
         f.fact_rows,
