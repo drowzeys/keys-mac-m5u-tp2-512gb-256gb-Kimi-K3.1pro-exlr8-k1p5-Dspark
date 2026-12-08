@@ -12,7 +12,8 @@
 #   --drafter-dir PATH     DSpark drafter directory on Mac A (default: ~/models/Kimi-K3.1-Pro-DSpark, or "none")
 #   --bin-dir PATH         Install directory on both Macs (default: ~/.local/opt/kimi-exlr8)
 #   --port PORT            OpenAI API port on Mac A (default: 8050)
-#   --context TOKENS       Context window (default: 131072; DSA sparse activates > 2048; max 1048576)
+#   --context TOKENS       Context window (default: 131072; DSA sparse activates > 2048; engine max 1048576;
+#                          524288 is the tested max on a 512 GB + 256 GB pair)
 #   --prompt-cache-gib GIB Prefix-cache snapshot budget in GiB (default: 12; 0 to disable)
 #   --warm-file PATH       Optional system-prompt (.txt/.md) or OpenAI payload (.json) to pre-warm TP=2 cache on start
 #   --update               Force re-download of prebuilt release binaries

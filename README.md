@@ -1,6 +1,6 @@
 # Kimi-K3.1-Pro (2.8T / 104B Active, EXLR8 K1.5/K2) + Native Metal DSpark on Dual M5 Ultra Mac Studios (`512 GB + 256 GB`, TP=2)
 
-**Run the full 93-layer 2.8-trillion-parameter `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` Mixture-of-Experts model (896 routed experts/layer, top-16 + shared expert, 70 KDA + 23 MLA/DSA sparse layers) natively across a 512 GB + 256 GB M5 Ultra Mac Studio pair (`TP=2` over 4× Thunderbolt 5 RDMA) with Rank-0 local [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) speculative decoding (tree drafts below 2K context, linear chains above), TP=2 exact prefix caching, and Metal 4 `matmul2d` prefill in TensorFold's native Metal engine. Measured on the same pair, same day, same harness as `v1.3`: cold prefill `+48–56%` (`84 → 125–140 tok/s`; a 15.3K-token agent prompt goes from `181.8 s` to `123.0 s`), decode `+6.6–7.5%` on code and refactor (`35.8` / `40.4 tok/s`), `+2.6%` reasoning, `+5%` on 4.2K long-context decode, prose and long agent turns unchanged.**
+**Run the full 93-layer 2.8-trillion-parameter `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` Mixture-of-Experts model (896 routed experts/layer, top-16 + shared expert, 70 KDA + 23 MLA/DSA sparse layers) natively across a 512 GB + 256 GB M5 Ultra Mac Studio pair (`TP=2` over 4× Thunderbolt 5 RDMA) with Rank-0 local [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) speculative decoding (tree drafts below 2K context, linear chains above), TP=2 exact prefix caching, and Metal 4 `matmul2d` prefill in TensorFold's native Metal engine. Measured on the same pair, same day, same harness as `v1.3`: cold prefill `+48–56%` (`84 → 125–140 tok/s`; a 15.3K-token agent prompt goes from `181.8 s` to `123.0 s`), decode `+6.6–7.5%` on code and refactor (`35.8` / `40.4 tok/s`), `+2.6%` reasoning, `+5%` on 4.2K long-context decode, prose and long agent turns unchanged. Context tested to `524288` tokens on this pair (exact needle retrieval at 57K tokens, short-context decode unchanged); see [Long Context](#long-context-512k-tested-1m-allocates).**
 
 Prebuilt macOS ARM64 binaries (`tensorfold-native` **1.4.0**, `tf-k3-pair-test`, `tf-k3-exlr8-check`) for the latest published release are attached to [Releases](https://github.com/drowzeys/keys-mac-m5u-tp2-512gb-256gb-Kimi-K3.1pro-exlr8-k1p5-Dspark/releases), so you can serve without installing Zig or Xcode.
 
@@ -67,6 +67,32 @@ Wider windows lose on codegen (same text, `7.24 → 7.84 s`) because every row p
 |---|---|---|---:|---:|---:|
 | **Mac A (512 GB M5 Ultra)** | Rank 0 (`halves 0..16`, no shared, + DSpark Q8/Q4) | `14.1 GiB` dense + `318.6 GiB` routed + `3.22 GiB` DSpark | **`173–305 GiB`** | `0.3 GiB` | **`6.2 s`** |
 | **Mac B (256 GB M5 Ultra)** | Rank 1 (`halves 16..24`, + `48`-half K2 shared) | `14.1 GiB` dense + `163.0 GiB` routed/shared | **`71–149 GiB`** | `0.2 GiB` | **`6.2 s`** |
+
+### Long Context: 512K Tested, 1M Allocates
+
+Kimi K3.1 Pro is a hybrid: only 24 of the 93 layers (MLA/DSA) keep a per-token cache; the 69 KDA layers keep a fixed-size state. Each rank allocates the full MLA latent (`512 + 64` × bf16) plus the DSA index key (`128` × bf16) for every MLA layer, so the cache is `24 × 1,408 = 33,792` bytes per token **on each rank** (computed from the allocation code): `4.1 GiB` at `131072`, `16.5 GiB` at `524288`, `33.0 GiB` at `1048576`. The KDA state (~0.2 GiB) and the 12 GiB prompt-cache budget do not grow with context; the DSpark drafter keeps only a 2,048-token sliding window. Past `KIMI_TREE_MAX_CTX=2048` tokens the drafter switches to linear chains, so long contexts draft the same way at 128K or 512K.
+
+Measured on the `512 GB + 256 GB` pair, `v1.4` binary, `--prompt-cache-gib 12`, `memguard.py` floors `MIN_GB_A=40` and `MIN_GB_B=20`:
+
+| `--context` | Mac A Metal allocation | Mac B Metal allocation | Mac B lowest reclaimable | Result |
+|---:|---:|---:|---:|---|
+| `131072` | not recorded | `189.9 GiB` | `91.5 GiB` (idle, after use) | serves (previous default) |
+| **`524288`** | **`363.4 GiB`** | **`203.5 GiB`** | **`28.5 GiB`** (during a 57K prefill) | **serves; tested below** |
+| `1048576` | `381.9 GiB` | `222.0 GiB` | `14.2 GiB` (first request) | loads, but memguard killed rank 1 on the first request (floor `20 GiB`) |
+
+Peak wired memory during the 57K-token prefill at `524288`: Mac A `371.9 GiB` of 512, Mac B `210.8 GiB` of 256. (Metal allocation is the IOGPU "Alloc system memory" counter, which includes other GPU clients; the engine's own share on Mac B is about 8 GiB less, by subtracting the known weight and cache sizes.)
+
+**`524288` is the largest power-of-two context we run on a 256 GB Mac B.** At 1M the engine on Mac B would need about `213 GiB`, right at the "RAM minus ~45 GB" ceiling we keep for macOS (a 512 GB Mac kernel-panicked earlier when an engine target crowded its wired limit), and reclaimable memory fell under the guard floor. The engine accepts `--context 1048576`; it needs more free memory on Mac B than this pair has with the guard at 20 GiB. On two 512 GB Macs it fits with room to spare (estimate, not measured).
+
+Results at `--context 524288`:
+
+| Test | Prompt | TTFT | Prefill | Decode | Answer |
+|---|---:|---:|---:|---:|---|
+| Needle (passphrase at 60% depth, thinking off) | `57,454 tok` | `430.2 s` | `133.5 tok/s` | — | **Exact** (`VIOLET-TANGERINE-4729`) |
+| Short prose, 256 tokens (2 runs) | `37 tok` | `2.9–3.1 s` | | **`22.0–22.1 tok/s`** | |
+| Short code, 256 tokens (2 runs) | `48 tok` | | | **`21.4–21.5 tok/s`** | |
+
+Same short prompts at `--context 131072` on the same binary, just before the restart: prose `21.4–22.0 tok/s`, code `21.4–21.5 tok/s`. Raising the allocation to 512K did not change short-context decode. (These two prompts are not the 6-test suite above; they were used only for the before/after comparison.) A 1M-token prefill was not run: at ~130 tok/s it would take over two hours.
 
 ---
 
@@ -151,9 +177,9 @@ Or pass `--build` to `oneshot-kimi.sh`:
 ```
 
 ### 4. Useful Environment Knobs & Agent Tips
-- `CTX=131072`: Context window (default `131072`; DSA sparse activates above `2048`; supports up to `1048576` — note `131072` uses only `4.3 GiB` KV cache per rank on 256 GB Mac B).
+- `CTX=131072`: Context window (default `131072`; DSA sparse activates above `2048`). The cache costs `33,792` bytes per token on each rank: `4.1 GiB` at `131072`, `16.5 GiB` at `524288`, `33.0 GiB` at `1048576`. **`CTX=524288` is the tested maximum on a 512 GB + 256 GB pair** (see [Long Context](#long-context-512k-tested-1m-allocates)); the engine accepts up to `1048576`, but on a 256 GB Mac B that ran memory under the guard floor. Set your client's context length to the same value.
 - `PROMPT_CACHE_GIB=12`: Per-rank prefix-cache snapshot budget in GiB (`0` disables caching; default `12`, lazy-allocated).
-- `MIN_GB_A=40` / `MIN_GB_B=25`: `memguard.py` reclaimable-memory floor on Mac A / Mac B (`25 GiB` on Mac B safely accommodates all 896 experts wiring during long prefills).
+- `MIN_GB_A=40` / `MIN_GB_B=25`: `memguard.py` reclaimable-memory floor on Mac A / Mac B. At `CTX=524288` Mac B's reclaimable memory bottomed at `28.5 GiB` during a 57K prefill; we ran it with `MIN_GB_B=20`. Do not lower the floor to fit 1M on a 256 GB Mac.
 - `KIMI_TREE=1` *(default)*: tree drafts (best-first Markov tree + `Tree-KDA` + `Tree-MLA/Tree-DSA`); `KIMI_TREE=0` drafts linear chains only.
 - `KIMI_TREE_MAX_CTX=2048` *(default)*: use the tree only while the context is shorter than this; longer contexts draft linear chains. `0` keeps the tree at every length.
 - `KIMI_VERIFY_WINDOW=8` *(default)*: rows verified per round (`2..16`). Above 8 the dense kernels switch to 16-row MMA and codegen got slower in our A/B, so leave it at 8 unless you measure otherwise.
@@ -184,6 +210,22 @@ Turn 1 in Hermes is only slow (`~164 s` at `84.3 tok/s`) because Hermes injects 
      ```
    - Or run [`kimi/warm_prefix.py`](kimi/warm_prefix.py) standalone (or send one `hermes chat -q "ping"` after boot) to warm the prefix cache in the background before your first interactive turn.
 
+### 6. Hermes / Agent Clients: Thinking ON + Keyless Web Search
+
+Two client-side settings made Hermes reliable on this server. Both are in [`kimi/hermes-kimi.example.yaml`](kimi/hermes-kimi.example.yaml).
+
+1. **Keep thinking on** (`chat_template_kwargs: {thinking: true, enable_thinking: true}` in both `model.extra_body` and the `custom_providers` entry).
+   - With thinking off and Hermes's ~28K-character system prompt, Kimi often wrote its reasoning as the reply, or answered "I'll get the data", and stopped (`finish=stop`, no tool call). Hermes then ended the turn with nothing done.
+   - Replaying the same conversation history with thinking on produced the tool calls instead (3 parallel `web_search` calls in one response).
+   - Tool calling itself works with thinking on or off, streaming and non-streaming; the failure was the model choosing to narrate instead of calling.
+   - Thinking tokens count against `max_tokens`, so keep `max_tokens` generous (`16384` in the example).
+2. **Use a keyless web backend**: `web.backend`, `web.search_backend` and `web.extract_backend` set to `keenable`.
+   - The previous setup (Brave free tier for search + `ddgs` for extract) failed under agent load: Brave returned HTTP 429, and `ddgs` cannot extract page text.
+   - `keenable` needs no API key and handles search and extract. Hermes falls over to `exa`, `parallel` or `firecrawl` if you have those configured; all four returned results in our test.
+3. **Match `model.context_length` to the server's `--context`** (`524288` in the example, see [Long Context](#long-context-512k-tested-1m-allocates)). If the client thinks the window is larger than the server's, the server refuses an over-long request (`prompt plus reply exceeds configured --context`) instead of Hermes compressing history first.
+
+Known server quirk: tool call ids repeat across turns (`call_1` every response). Hermes renames duplicates itself, so nothing breaks, but other clients that key on the id may need the same handling.
+
 ---
 
 ## Credits & License
@@ -194,4 +236,6 @@ Turn 1 in Hermes is only slow (`~164 s` at `84.3 tok/s`) because Hermes injects 
 - **Inferact**: the [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) drafter (DSpark block drafting, Markov and confidence heads).
 - **ExLlamaV3 / EXL3**: the trellis + Hadamard quantization family EXLR8 descends from.
 - **Gemini (Google)** and **Claude (Anthropic)** coding agents: `v1.4`'s tree drafting, Tree-KDA/MLA/DSA, Metal 4 prefill and 16-row verify kernels were written in an earlier agent session (Gemini, then Claude); a later Claude session finished the runtime window option, the shared/routed verify activation staging, the long-context tree limit, and the measurements in this README.
+- **[Hermes Agent](https://github.com/NousResearch/hermes-agent)** (Nous Research): the agent client used for the long-prompt benchmark, the tool-calling checks and the client settings in Section 6.
+- **Keenable**, **Exa**, **Parallel** and **Firecrawl**: the web search/extract backends Hermes used in Section 6 (`keenable` keyless primary, the others as fallbacks).
 - Model weights belong to their owners: Moonshot AI / Kindling AI (`kindlingai/Kimi-K3.1-Pro-exlr8-k1p5`) and Inferact (`Inferact/Kimi-K3.1-Pro-DSpark`).

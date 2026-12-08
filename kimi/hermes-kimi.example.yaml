@@ -7,6 +7,12 @@
 #   (do NOT use "xhigh").
 # - Keep system prompts & tool schemas deterministic across sessions so /new
 #   hits ~99.8% TP=2 prefix cache (0.95-3.19s TTFT after a single warm turn).
+# - Keep thinking ON for agent use. With thinking off and Hermes's
+#   ~28K-character system prompt, Kimi often wrote its plan as the reply
+#   ("I'll get the data") and stopped (finish=stop, no tool call). The same
+#   history with thinking on issued the tool calls (3 parallel web_search).
+# - context_length must not exceed the server's --context (524288 tested on a
+#   512 GB + 256 GB pair; 131072 is the launcher default).
 
 model:
   default: kimi-k3.1-pro
@@ -14,7 +20,7 @@ model:
   base_url: http://<MAC_A_IP>:8050/v1
   api_key: EMPTY
   max_tokens: 16384
-  context_length: 131072
+  context_length: 524288
   api_mode: chat_completions
   extra_body:
     temperature: 0.6
@@ -22,8 +28,8 @@ model:
     top_k: 20
     repetition_penalty: 1.0
     chat_template_kwargs:
-      thinking: false
-      enable_thinking: false
+      thinking: true
+      enable_thinking: true
 
 custom_providers:
   - name: kimi-k31
@@ -36,11 +42,19 @@ custom_providers:
       top_k: 20
       repetition_penalty: 1.0
       chat_template_kwargs:
-        thinking: false
-        enable_thinking: false
+        thinking: true
+        enable_thinking: true
     models:
       kimi-k3.1-pro: {}
     models_discovered: true
+
+# Keyless web search/extract. keenable needs no API key; Hermes fails over to
+# exa / parallel / firecrawl when those are configured. (brave-free returned
+# HTTP 429 under agent load, and the ddgs backend could not extract pages.)
+web:
+  backend: keenable
+  search_backend: keenable
+  extract_backend: keenable
 
 agent:
   reasoning_effort: high
