@@ -18,7 +18,7 @@ const F_NOCACHE: c_int = 48;
 
 pub const max_taps: usize = 8;
 pub const max_layers: usize = 8;
-pub const max_block: u32 = 8;
+pub const max_block: u32 = 16;
 pub const topk_blocks: u32 = 64;
 pub const topk_per_blk: u32 = 16;
 pub const topk_cands: u32 = 128;
@@ -1054,7 +1054,7 @@ pub const Dspark = struct {
 
         // Optional fused absorb in the SAME concurrent encoder with explicit memory barriers!
         if (absorb_rows > 0) {
-            if (absorb_rows >= kernels.mma_rows) {
+            if (absorb_rows > 16) {
                 // q8Sliced/q4Sliced need serial ordering on d.part; end concurrent encoder not needed if rare, fallback:
                 e.end();
                 const ae = cb.compute(.serial);
@@ -1332,7 +1332,7 @@ pub const Dspark = struct {
             }
         }
 
-        if (absorb_rows >= kernels.mma_rows) {
+        if (absorb_rows > 16) {
             try d.absorb(queue, k, exk, slot, absorb_start_pos, absorb_row_off, absorb_rows);
             return d.runDraftGpuPass(queue, k, exk, target_head, slot, 0, 0, 0, in_tokens, anchor_pos);
         }
@@ -1650,7 +1650,7 @@ pub const Dspark = struct {
     ) !u32 {
         const c = &d.c;
         if (slot >= d.slots.len) return 0;
-        const max_nodes: u32 = @min(budget_req, 7);
+        const max_nodes: u32 = @min(budget_req, 15);
         const eff_off: u32 = if (absorb_path.len > 0) d.compactTapsInPlace(absorb_row_off, absorb_path) else 0;
         const absorb_rows: u32 = @intCast(absorb_path.len);
         if (absorb_rows > 0 and eff_off + absorb_rows > d.max_absorb_rows) return error.BadDsparkAbsorb;
@@ -1660,7 +1660,7 @@ pub const Dspark = struct {
             return 0;
         }
 
-        const depth: u32 = @min(c.block_size, max_block);
+        const depth: u32 = @min(c.block_size, 7);
         var p1_tokens: [max_block]u32 = undefined;
         p1_tokens[0] = anchor_tok;
         for (1..depth) |i| p1_tokens[i] = c.mask_token_id;
@@ -1692,8 +1692,7 @@ pub const Dspark = struct {
             return 0;
         }
 
-        // Optional Pass-2 Contextual Beam on #2 root candidate (opt-in via KIMI_BEAM_PASS2=1;
-        // 1-pass Markov SpecTree is faster by default on Dual M5 Ultra since Pass-1 + Markov already matches acceptance!)
+        // Optional Pass-2 Contextual Beam on #2 root candidate (opt-in via KIMI_BEAM_PASS2=1)
         const beam_enabled = if (std.c.getenv("KIMI_BEAM_PASS2")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         const beam_thresh_pct: u32 = blk: {
             const raw = std.c.getenv("KIMI_BEAM_THRESH_PCT") orelse break :blk 68;
@@ -1719,7 +1718,6 @@ pub const Dspark = struct {
             d.computeConfBases(p2_depth, &conf_base_p2);
             has_p2 = true;
         }
-        d.last_propose_ms = total_ms;
 
         // Best-First Markov SpecTree expansion (topological order: parent always emitted before child;
         // highest cumulative reach probability first, so any prefix cut keeps the optimal subtree!).
@@ -1728,15 +1726,14 @@ pub const Dspark = struct {
             parent: i32 = -1,
             depth: u32 = 0,
             reach: f32 = 0,
-            branch: u8 = 0,
+            branch: u8 = 0, // 0: Pass-1, 1: Beam Pass-2 (#2 root), 2: Deep-Code Pass-2 (depths 7..13)
             used: bool = false,
         };
-        var front: [48]Frontier = @splat(.{});
+        var front: [96]Frontier = @splat(.{});
         var f_len: usize = 0;
 
         for (0..n_root) |ci| {
             if (f_len >= front.len) break;
-            // Only push alternative branches if they have meaningful probability (> 4%)
             if (ci > 0 and root_children[ci].prob < 0.04) continue;
             front[f_len] = .{
                 .tok = root_children[ci].tok,
@@ -1751,64 +1748,155 @@ pub const Dspark = struct {
 
         const sr = &d.slots[slot];
         var out_len: u32 = 0;
-        while (out_len < max_nodes) {
-            var best_idx: ?usize = null;
-            var best_reach: f32 = -1.0;
-            for (0..f_len) |fi| {
-                if (front[fi].used) continue;
-                if (front[fi].reach > best_reach or
-                    (front[fi].reach == best_reach and best_idx != null and front[fi].depth < front[best_idx.?].depth))
-                {
-                    best_reach = front[fi].reach;
-                    best_idx = fi;
+        var deep_leaf_idx: ?u32 = null;
+        var deep_leaf_reach: f32 = 0.0;
+        var deep_max_depth: u32 = depth;
+        var deep_cids: [max_block * topk_cands]i32 = undefined;
+        var deep_cvals: [max_block * topk_cands]f32 = undefined;
+        var conf_base_deep: [max_block]f32 = @splat(0);
+        var has_deep = false;
+
+        const phase1_limit: u32 = @min(max_nodes, depth);
+        const deep_enabled = if (std.c.getenv("KIMI_DEEP_CODE_PASS2")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        const deep_thresh_pct: u32 = blk: {
+            const raw = std.c.getenv("KIMI_DEEP_THRESH_PCT") orelse break :blk 35;
+            break :blk std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 35;
+        };
+        const deep_thresh: f32 = @as(f32, @floatFromInt(deep_thresh_pct)) / 100.0;
+
+        // Two-phase unified Best-First loop:
+        // Phase 0: expand up to phase1_limit (<= 7) nodes using Pass 1.
+        // Between Phase 0 & 1: if max_nodes > 7 and a depth-6 leaf has reach >= deep_thresh,
+        // run a single 14-row causal DSpark Pass 2 ([anchor, chain[0..6], MASK x 6]) to unlock depth 7..13!
+        // Otherwise skip Pass 2 (0 extra ms!) and expand branching Markov SpecTree up to max_nodes (15)!
+        for (0..2) |phase| {
+            const limit: u32 = if (phase == 0) phase1_limit else max_nodes;
+            if (phase == 1) {
+                if (out_len >= max_nodes) break;
+                if (deep_enabled and max_nodes > depth and deep_leaf_idx != null and deep_leaf_reach >= deep_thresh and depth + c.block_size <= max_block) {
+                    const lidx = deep_leaf_idx.?;
+                    // Reconstruct root->leaf token chain (length == depth)
+                    var chain: [8]u32 = undefined;
+                    var cur: i32 = @intCast(lidx);
+                    var k_rev: u32 = depth;
+                    while (cur >= 0 and k_rev > 0) {
+                        k_rev -= 1;
+                        chain[k_rev] = sr.tree_tokens[@intCast(cur)];
+                        cur = sr.tree_parents[@intCast(cur)];
+                    }
+                    if (k_rev == 0) {
+                        const extra: u32 = @min(c.block_size, max_nodes - out_len);
+                        const d_rows: u32 = depth + extra; // 1 anchor + (depth-1) chain + chain[depth-1] + (extra-1) MASKs <= 14!
+                        if (d_rows <= max_block) {
+                            var d_tokens: [max_block]u32 = undefined;
+                            d_tokens[0] = anchor_tok;
+                            for (0..depth) |ci| d_tokens[1 + ci] = chain[ci];
+                            for (depth + 1 .. d_rows) |ci| d_tokens[ci] = c.mask_token_id;
+                            total_ms += try d.runDraftGpuPass(queue, k, exk, target_head, slot, 0, 0, 0, d_tokens[0..d_rows], anchor_pos);
+                            @memcpy(deep_cids[0 .. d_rows * topk_cands], d.cand_ids.slice(i32, @as(usize, d_rows) * topk_cands));
+                            @memcpy(deep_cvals[0 .. d_rows * topk_cands], d.cand_vals.slice(f32, @as(usize, d_rows) * topk_cands));
+                            d.computeConfBases(d_rows, &conf_base_deep);
+                            deep_max_depth = d_rows;
+                            has_deep = true;
+
+                            // Push depth-7 children of deep_leaf_idx from deep_cids[depth]!
+                            var ch: [3]StepChild = undefined;
+                            const nch = d.evalMarkovTopK(
+                                sr.tree_tokens[lidx],
+                                deep_cids[depth * topk_cands ..][0..topk_cands],
+                                deep_cvals[depth * topk_cands ..][0..topk_cands],
+                                conf_base_deep[depth],
+                                @as(u64, anchor_pos) + 1 + depth,
+                                sample_opt,
+                                3,
+                                &ch,
+                            );
+                            for (0..nch) |ci| {
+                                if (f_len >= front.len) break;
+                                const child_reach = deep_leaf_reach * ch[ci].prob;
+                                if (ci > 0 and child_reach < 0.03) continue;
+                                front[f_len] = .{
+                                    .tok = ch[ci].tok,
+                                    .parent = @intCast(lidx),
+                                    .depth = depth,
+                                    .reach = child_reach,
+                                    .branch = 2,
+                                    .used = false,
+                                };
+                                f_len += 1;
+                            }
+                        }
+                    }
                 }
             }
-            const bi = best_idx orelse break;
-            front[bi].used = true;
-            const node = front[bi];
 
-            const idx = out_len;
-            sr.tree_tokens[idx] = node.tok;
-            sr.tree_parents[idx] = node.parent;
-            sr.tree_reach[idx] = node.reach;
-            sr.held[idx] = node.tok;
-            sr.conf[idx] = node.reach;
-            out_len += 1;
+            while (out_len < limit) {
+                var best_idx: ?usize = null;
+                var best_reach: f32 = -1.0;
+                for (0..f_len) |fi| {
+                    if (front[fi].used) continue;
+                    if (front[fi].reach > best_reach or
+                        (front[fi].reach == best_reach and best_idx != null and front[fi].depth < front[best_idx.?].depth))
+                    {
+                        best_reach = front[fi].reach;
+                        best_idx = fi;
+                    }
+                }
+                const bi = best_idx orelse break;
+                front[bi].used = true;
+                const node = front[bi];
 
-            if (out_len < max_nodes and node.depth + 1 < depth) {
-                const next_step = node.depth + 1;
-                const use_p2 = (node.branch == 1) and has_p2 and (next_step < p2_depth);
-                const cids_src = if (use_p2) p2_cids[next_step * topk_cands ..][0..topk_cands] else p1_cids[next_step * topk_cands ..][0..topk_cands];
-                const cvals_src = if (use_p2) p2_cvals[next_step * topk_cands ..][0..topk_cands] else p1_cvals[next_step * topk_cands ..][0..topk_cands];
-                const cb_val = if (use_p2) conf_base_p2[next_step] else conf_base_p1[next_step];
+                const idx = out_len;
+                sr.tree_tokens[idx] = node.tok;
+                sr.tree_parents[idx] = node.parent;
+                sr.tree_reach[idx] = node.reach;
+                sr.held[idx] = node.tok;
+                sr.conf[idx] = node.reach;
+                out_len += 1;
 
-                var ch: [3]StepChild = undefined;
-                const nch = d.evalMarkovTopK(
-                    node.tok,
-                    cids_src,
-                    cvals_src,
-                    cb_val,
-                    @as(u64, anchor_pos) + 1 + next_step,
-                    sample_opt,
-                    3,
-                    &ch,
-                );
-                for (0..nch) |ci| {
-                    if (f_len >= front.len) break;
-                    const child_reach = node.reach * ch[ci].prob;
-                    if (ci > 0 and child_reach < 0.03) continue;
-                    front[f_len] = .{
-                        .tok = ch[ci].tok,
-                        .parent = @intCast(idx),
-                        .depth = next_step,
-                        .reach = child_reach,
-                        .branch = node.branch,
-                        .used = false,
-                    };
-                    f_len += 1;
+                if (phase == 0 and node.depth + 1 == depth and node.branch == 0 and node.reach > deep_leaf_reach) {
+                    deep_leaf_idx = idx;
+                    deep_leaf_reach = node.reach;
+                }
+
+                const max_d_for_branch: u32 = if (node.branch == 2 and has_deep) deep_max_depth else depth;
+                if (out_len < max_nodes and node.depth + 1 < max_d_for_branch) {
+                    const next_step = node.depth + 1;
+                    const use_deep = (node.branch == 2) and has_deep and (next_step < deep_max_depth);
+                    const use_p2 = (!use_deep) and (node.branch == 1) and has_p2 and (next_step < p2_depth);
+                    const cids_src = if (use_deep) deep_cids[next_step * topk_cands ..][0..topk_cands] else if (use_p2) p2_cids[next_step * topk_cands ..][0..topk_cands] else p1_cids[next_step * topk_cands ..][0..topk_cands];
+                    const cvals_src = if (use_deep) deep_cvals[next_step * topk_cands ..][0..topk_cands] else if (use_p2) p2_cvals[next_step * topk_cands ..][0..topk_cands] else p1_cvals[next_step * topk_cands ..][0..topk_cands];
+                    const cb_val = if (use_deep) conf_base_deep[next_step] else if (use_p2) conf_base_p2[next_step] else conf_base_p1[next_step];
+
+                    var ch: [3]StepChild = undefined;
+                    const nch = d.evalMarkovTopK(
+                        node.tok,
+                        cids_src,
+                        cvals_src,
+                        cb_val,
+                        @as(u64, anchor_pos) + 1 + next_step,
+                        sample_opt,
+                        3,
+                        &ch,
+                    );
+                    for (0..nch) |ci| {
+                        if (f_len >= front.len) break;
+                        const child_reach = node.reach * ch[ci].prob;
+                        if (ci > 0 and child_reach < 0.03) continue;
+                        front[f_len] = .{
+                            .tok = ch[ci].tok,
+                            .parent = @intCast(idx),
+                            .depth = next_step,
+                            .reach = child_reach,
+                            .branch = node.branch,
+                            .used = false,
+                        };
+                        f_len += 1;
+                    }
                 }
             }
         }
+        d.last_propose_ms = total_ms;
         sr.held_len = out_len;
         sr.tree_len = out_len;
         return out_len;

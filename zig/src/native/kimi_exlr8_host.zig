@@ -90,8 +90,13 @@ const SlotState = struct {
     pending_abs_path: [16]u32 = .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 },
 };
 
-// Measured 93-layer TP=2 (Mac A 512GB + Mac B 256GB, 4x TB5 MCDMA) forward latency by total rows (1..8 fast concurrent + int16 imad EXLR8 + templated shared_v + q4/q8_mma8 path).
-const verify_window: u32 = 8;
+// Measured 93-layer TP=2 (Mac A 512GB + Mac B 256GB, 4x TB5 MCDMA) forward latency by total rows (1..16 fast concurrent + int16 imad EXLR8 + templated shared_v + q4/q8_mma8/mma16 path).
+const verify_window_max: u32 = 16;
+/// Default 8 (measured fastest live); KIMI_VERIFY_WINDOW=9..16 opts into the 16-row mma16/Tree-16 verify path.
+fn verifyWindow() u32 {
+    const v = envU32("KIMI_VERIFY_WINDOW") orelse 8;
+    return std.math.clamp(v, 2, verify_window_max);
+}
 const tp2_window_costs = [_]lanes.config.Cost{
     .{ .width = 1, .ms = 51.7 },
     .{ .width = 2, .ms = 72.5 },
@@ -101,6 +106,17 @@ const tp2_window_costs = [_]lanes.config.Cost{
     .{ .width = 6, .ms = 137.0 },
     .{ .width = 7, .ms = 152.0 },
     .{ .width = 8, .ms = 166.0 },
+    // 9..16 (KIMI_VERIFY_WINDOW > 8 only): scaled from the 5-layer local forward of each rank relative to
+    // 8 rows (rank 0: 8.5 -> 10.3 / 12.1 / 14.8 ms at 9 / 12 / 16 rows; rank 1: 8.9 -> 10.4 / 15.7 ms).
+    // Rows 9..16 take the mma16 dense kernels, which cost ~1.7x the mma8 ones, so width 9 is a step, not a slope.
+    .{ .width = 9, .ms = 198.0 },
+    .{ .width = 10, .ms = 207.0 },
+    .{ .width = 11, .ms = 216.0 },
+    .{ .width = 12, .ms = 231.0 },
+    .{ .width = 13, .ms = 248.0 },
+    .{ .width = 14, .ms = 265.0 },
+    .{ .width = 15, .ms = 282.0 },
+    .{ .width = 16, .ms = 300.0 },
 };
 
 const Exlr8Metal = struct {
@@ -126,6 +142,10 @@ const Exlr8Metal = struct {
     healthy: std.atomic.Value(bool) = .init(true),
     last_gpu_ms: f64 = 0,
     use_tree: bool = true,
+    /// Tree drafting only while the anchor position is below this (0 = always); linear chains past it.
+    /// Default 2048: past the DSA top-2048 threshold linear chains measured faster (6-test DSA +13%, 14.5K agent turn 2 +6%).
+    tree_max_pos: u32 = 2048,
+    verify_w: u32 = 8,
     snaps: std.AutoHashMapUnmanaged(u32, *Exlr8Snap) = .empty,
     next_snap_id: u32 = 1,
 
@@ -265,6 +285,8 @@ const Exlr8Metal = struct {
             .resident = resident,
             .values = values,
             .use_tree = (dspark_opt != null) and ((envU32("KIMI_TREE") orelse 1) != 0),
+            .tree_max_pos = envU32("KIMI_TREE_MAX_CTX") orelse 2048,
+            .verify_w = verifyWindow(),
         };
         return m;
     }
@@ -635,7 +657,7 @@ const Exlr8Metal = struct {
     fn facts(m: *const Exlr8Metal) lanes.Model {
         if (m.dspark != null) {
             return .{
-                .exact_width = verify_window,
+                .exact_width = m.verify_w,
                 .hidden_rows = true,
                 .batch_rows = gpu_rows,
                 .max_streams = @intCast(m.slots.len),
@@ -645,15 +667,15 @@ const Exlr8Metal = struct {
                 .speculate = true,
                 .speculate_early = false,
                 .fixed_draft_block = true,
-                .drafts = verify_window - 1,
-                .mtp_step_ms = 3.6 / @as(f64, verify_window - 1),
+                .drafts = m.verify_w - 1,
+                .mtp_step_ms = 3.6 / @as(f64, @min(m.verify_w - 1, 7)),
                 .draft_probabilities = true,
                 .plain_guard = true,
-                .window_costs = &tp2_window_costs,
-                .shared_costs = &tp2_window_costs,
+                .window_costs = tp2_window_costs[0..m.verify_w],
+                .shared_costs = tp2_window_costs[0..m.verify_w],
             };
         }
-        return .{ .exact_width = verify_window, .hidden_rows = true, .batch_rows = gpu_rows, .max_streams = @intCast(m.slots.len), .streams_exact = true, .copy_drafts = true, .window_costs = &tp2_window_costs, .shared_costs = &tp2_window_costs };
+        return .{ .exact_width = m.verify_w, .hidden_rows = true, .batch_rows = gpu_rows, .max_streams = @intCast(m.slots.len), .streams_exact = true, .copy_drafts = true, .window_costs = &tp2_window_costs, .shared_costs = &tp2_window_costs };
     }
 
     fn backend(m: *Exlr8Metal) be.Backend {
@@ -1008,8 +1030,11 @@ const Exlr8Metal = struct {
                 if (sm.temperature > 0) .{ .temperature = @floatCast(sm.temperature), .seed = sm.seed, .uniformFn = lanes.sampling.uniform } else null
             else
                 null;
-            const prop_depth: u32 = @min(r.depth, d.c.block_size);
-            if (m.use_tree) {
+            // Past KIMI_TREE_MAX_CTX (default 2048, the DSA top-k threshold; 0 = always tree) rounds verify linear chains;
+            // the linear propose leaves tree_len = 0, so treeFn hands the engine no tree for that round.
+            const tree_now = m.use_tree and (m.tree_max_pos == 0 or anchor_pos < m.tree_max_pos);
+            const prop_depth: u32 = if (tree_now) @min(r.depth, m.verify_w - 1) else @min(r.depth, d.c.block_size);
+            if (tree_now) {
                 _ = try d.absorbAndProposeTree(
                     m.queue,
                     &m.k,
@@ -1228,7 +1253,7 @@ pub fn open(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !?api.O
     h.a = gpa;
     h.metal = metal;
     h.cache = null;
-    h.config = try lanes.Config.init(gpa, facts, verify_window, verify_window - 1);
+    h.config = try lanes.Config.init(gpa, facts, metal.verify_w, metal.verify_w - 1);
     errdefer h.config.deinit(gpa);
     h.clock = .{ .io = io };
     h.core = lanes.Engine.init(gpa, &h.config, metal.backend(), h.clock.clock());

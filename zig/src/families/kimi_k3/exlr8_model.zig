@@ -345,7 +345,7 @@ pub const Exlr8Scratch = struct {
         const opts = mtl.ResourceOptions.shared;
         const R: usize = (rows_max + 31) / 32 * 32;
         const P: usize = R * c.topk;
-        const part_bytes = @max(@as(usize, 6 << 20), @as(usize, c.topk) * owned_halves * 8 * 128 * 4 + (4 << 20));
+        const part_bytes = @max(@as(usize, 16 << 20), @as(usize, c.topk) * owned_halves * 16 * 128 * 4 + (8 << 20));
         const ss: usize = @max(@as(usize, max_ctx), 2048);
         const kda_heads_local: usize = c.kda_heads / tp;
         const kda_w: usize = kda_heads_local * c.kda_dim;
@@ -356,7 +356,7 @@ pub const Exlr8Scratch = struct {
             .z_out = try device.buffer(P * c.latent * 4, opts),
             .sh_act_rot = try device.buffer(R * c.shared_inter * 4, opts),
             .part = try device.buffer(part_bytes, opts),
-            .bias_sum = try device.buffer(32768, opts),
+            .bias_sum = try device.buffer(65536, opts),
             .local_logits = try device.buffer(R * (c.vocab / tp) * 2, opts),
             .idx_q = try device.buffer(R * 32 * 128 * 4, opts),
             .idx_k_raw = try device.buffer(R * 128 * 4, opts),
@@ -386,7 +386,7 @@ pub const Exlr8Scratch = struct {
         return .{ .buf = s.bias_sum, .off = 6144 };
     }
     pub fn shActSum(s: *const Exlr8Scratch) Ref {
-        return .{ .buf = s.bias_sum, .off = 22528 };
+        return .{ .buf = s.bias_sum, .off = 32768 };
     }
 
     pub fn buffers(s: *const Exlr8Scratch, out: *std.ArrayList(mtl.Buffer), gpa: std.mem.Allocator) !void {
@@ -965,7 +965,7 @@ pub const Model = struct {
         var total_s: f64 = 0;
 
         var start: usize = 0;
-        const conc = sc.rows <= 8;
+        const conc = sc.rows <= 16;
         while (start < m.ready) {
             const end = @min(m.ready, start + step);
             const is_last = end == m.ready;
@@ -1262,7 +1262,11 @@ pub const Model = struct {
                     }
                     matRows(k, exk, e.*, xin, a.fa, sc.ref("fa"), sc.ref("part"), false, H, c.kda_dim, sc.rows, H, c.kda_dim);
                     matRows(k, exk, e.*, xin, a.b, sc.ref("braw"), sc.ref("part"), false, H, heads_local, sc.rows, H, heads_local);
-                    k.rows(e.*, sc.ref("fa"), .{ .buf = a.fb }, sc.ref("f"), sc.ref("part"), false, .{ .K = c.kda_dim, .N = W_local, .rows = sc.rows, .x_stride = c.kda_dim, .y_stride = W_local });
+                    if (sc.rows >= kernels.mma_rows and c.kda_dim == 128) {
+                        exk.bf16K128Mma(e.*, sc.ref("fa"), .{ .buf = a.fb }, sc.ref("f"), .{ .K = c.kda_dim, .N = W_local, .rows = sc.rows, .x_stride = c.kda_dim, .y_stride = W_local });
+                    } else {
+                        k.rows(e.*, sc.ref("fa"), .{ .buf = a.fb }, sc.ref("f"), sc.ref("part"), false, .{ .K = c.kda_dim, .N = W_local, .rows = sc.rows, .x_stride = c.kda_dim, .y_stride = W_local });
+                    }
                 }
                 const kw = kernels.KdaWeights{
                     .conv_q = a.conv_q.gpuAddress(),
@@ -1494,7 +1498,7 @@ pub const Model = struct {
                     .lin = c.situ_linear,
                 };
                 const part_r: Ref = .{ .buf = exsc.part, .off = 0 };
-                const part_sh: Ref = .{ .buf = exsc.part, .off = 2 << 20 };
+                const part_sh: Ref = .{ .buf = exsc.part, .off = 8 << 20 };
 
                 if (conc) {
                     // Concurrent decode/verify (rows <= 8): fully overlap router + routed_down + routed + shared K2!

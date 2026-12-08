@@ -555,8 +555,8 @@ kernel void k3_router_plan_many(device const uint* ids [[buffer(0)]],
                                 constant RouteManyArgs& a [[buffer(5)]],
                                 uint tid [[thread_index_in_threadgroup]]) {
   threadgroup short tg_head[896];
-  threadgroup short tg_next[128];
-  threadgroup ushort tg_slot_e[128];
+  threadgroup short tg_next[256];
+  threadgroup ushort tg_slot_e[256];
 
   for (uint e = tid; e < a.experts; e += 128u) tg_head[e] = -1;
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -606,9 +606,9 @@ kernel void k3_router_plan_v(device const float* logits [[buffer(0)]], device co
                              uint sg [[simdgroup_index_in_threadgroup]],
                              uint lane [[thread_index_in_simdgroup]]) {
   threadgroup short tg_head[896];
-  threadgroup short tg_next[128];
-  threadgroup ushort tg_slot_e[128];
-  threadgroup ushort tg_ids[128];
+  threadgroup short tg_next[256];
+  threadgroup ushort tg_slot_e[256];
+  threadgroup ushort tg_ids[256];
 
   for (uint e = tid; e < a.experts; e += 256u) tg_head[e] = -1;
 

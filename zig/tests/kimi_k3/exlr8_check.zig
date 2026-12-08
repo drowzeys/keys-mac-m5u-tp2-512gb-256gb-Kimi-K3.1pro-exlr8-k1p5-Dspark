@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(gpa);
     defer gpa.free(args);
 
-    const model_dir = if (args.len > 1) args[1] else "/Users/cityhunter/models/Kimi-K3.1-Pro-exlr8-k1p5";
+    const model_dir = if (args.len > 1) args[1] else "models/Kimi-K3.1-Pro-exlr8-k1p5";
     const nlayers: u32 = if (args.len > 2) try std.fmt.parseInt(u32, args[2], 10) else 4;
     const profile93 = args.len > 3 and (std.mem.eql(u8, args[3], "profile93") or std.mem.eql(u8, args[3], "profile93_r1"));
     const prof_rank: u32 = if (args.len > 3 and std.mem.eql(u8, args[3], "profile93_r1")) 1 else 0;
@@ -86,8 +86,13 @@ pub fn main(init: std.process.Init) !void {
         const max_slots = @min(c.experts, pairs);
         const tids = sc.tids.slice(u32, pairs);
         const tw = sc.tw.slice(f32, pairs);
+        // KIMI_PROF_GROUP=g: rows in blocks of g pick the same 16 experts (count = g per slot), like
+        // consecutive verify rows that share experts; default 1 = every pair a distinct expert.
+        const prof_group: usize = if (std.c.getenv("KIMI_PROF_GROUP")) |v| (std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1) else 1;
         for (0..pairs) |j| {
-            tids[j] = @intCast((j * 13) % c.experts);
+            const r = j / c.topk;
+            const kk = j % c.topk;
+            tids[j] = if (prof_group > 1) @intCast((kk * 13 + (r / prof_group) * 101) % c.experts) else @intCast((j * 13) % c.experts);
             tw[j] = 1.0 / 16.0;
         }
         const H = c.hidden;
@@ -127,7 +132,7 @@ pub fn main(init: std.process.Init) !void {
             fn f(x: @TypeOf(pctx), e: mtl.ComputeEncoder) void {
                 for (x.m.layers[0..x.m.ready]) |*l| switch (l.attn) {
                     .kda => |*a| {
-                        if (x.rows < k3.kernels.mma_rows) {
+                        if (x.rows <= 16) {
                             x.exk.q4Qkvg(e, x.sc.ref("xin"), .{ .buf = a.q.q4.q }, .{ .buf = a.q.q4.s }, .{ .buf = a.k.q4.q }, .{ .buf = a.k.q4.s }, .{ .buf = a.v.q4.q }, .{ .buf = a.v.q4.s }, .{ .buf = a.g.q4.q }, .{ .buf = a.g.q4.s }, x.sc.ref("proj"), x.sc.ref("g2"), .{ .K = x.H, .N = x.W2, .rows = x.rows, .x_stride = x.H, .y_stride = 3 * x.W2 });
                         } else {
                             x.exk.q4Rows(x.k, e, x.sc.ref("xin"), .{ .buf = a.q.q4.q }, .{ .buf = a.q.q4.s }, x.sc.ref("proj"), x.sc.ref("part"), false, .{ .K = x.H, .N = x.W2, .rows = x.rows, .x_stride = x.H, .y_stride = 3 * x.W2 });
@@ -145,7 +150,11 @@ pub fn main(init: std.process.Init) !void {
                 for (x.m.layers[0..x.m.ready]) |*l| switch (l.attn) {
                     .kda => |*a| {
                         x.exk.q8Rows(x.k, e, x.sc.ref("xin"), .{ .buf = a.fa.q8.q }, .{ .buf = a.fa.q8.s }, x.sc.ref("fa"), x.sc.ref("part"), false, .{ .K = x.H, .N = x.c.kda_dim, .rows = x.rows, .x_stride = x.H, .y_stride = x.c.kda_dim });
-                        x.k.rows(e, x.sc.ref("fa"), .{ .buf = a.fb }, x.sc.ref("f"), x.sc.ref("part"), false, .{ .K = x.c.kda_dim, .N = x.W2, .rows = x.rows, .x_stride = x.c.kda_dim, .y_stride = x.W2 });
+                        if (x.rows >= k3.kernels.mma_rows and x.c.kda_dim == 128) {
+                            x.exk.bf16K128Mma(e, x.sc.ref("fa"), .{ .buf = a.fb }, x.sc.ref("f"), .{ .K = x.c.kda_dim, .N = x.W2, .rows = x.rows, .x_stride = x.c.kda_dim, .y_stride = x.W2 });
+                        } else {
+                            x.k.rows(e, x.sc.ref("fa"), .{ .buf = a.fb }, x.sc.ref("f"), x.sc.ref("part"), false, .{ .K = x.c.kda_dim, .N = x.W2, .rows = x.rows, .x_stride = x.c.kda_dim, .y_stride = x.W2 });
+                        }
                         x.exk.q8Rows(x.k, e, x.sc.ref("xin"), .{ .buf = a.b.q8.q }, .{ .buf = a.b.q8.s }, x.sc.ref("braw"), x.sc.ref("part"), false, .{ .K = x.H, .N = x.c.kda_heads / 2, .rows = x.rows, .x_stride = x.H, .y_stride = x.c.kda_heads / 2 });
                         x.exk.q4Rows(x.k, e, x.sc.ref("y"), .{ .buf = a.o.q4.q }, .{ .buf = a.o.q4.s }, x.sc.ref("delta"), x.sc.ref("part"), true, .{ .K = x.W2, .N = x.H, .rows = x.rows, .x_stride = x.W2, .y_stride = x.H });
                     },
@@ -190,7 +199,7 @@ pub fn main(init: std.process.Init) !void {
                     .moe => |*mo| {
                         x.exk.q8Rows(x.k, e, x.sc.ref("xin"), .{ .buf = mo.router.q8.q }, .{ .buf = mo.router.q8.s }, x.sc.ref("rlogits"), x.sc.ref("part"), true, .{ .K = x.H, .N = x.c.experts, .rows = x.rows, .x_stride = x.H, .y_stride = x.c.experts });
                         x.exk.q4Rows(x.k, e, x.sc.ref("xin"), .{ .buf = mo.down.q4.q }, .{ .buf = mo.down.q4.s }, x.sc.ref("lat"), x.sc.ref("part"), false, .{ .K = x.H, .N = x.L, .rows = x.rows, .x_stride = x.H, .y_stride = x.L });
-                        if (x.rows < k3.kernels.mma_rows) {
+                        if (x.rows <= 16) {
                             x.exk.q4RowsAdd(e, x.sc.ref("ynorm"), .{ .buf = mo.up.q4.q }, .{ .buf = mo.up.q4.s }, x.sc.ref("sh"), x.sc.ref("delta"), .{ .K = x.L, .N = x.H, .rows = x.rows, .x_stride = x.L, .y_stride = x.H });
                         } else {
                             x.exk.q4Rows(x.k, e, x.sc.ref("ynorm"), .{ .buf = mo.up.q4.q }, .{ .buf = mo.up.q4.s }, x.sc.ref("up"), x.sc.ref("part"), false, .{ .K = x.L, .N = x.H, .rows = x.rows, .x_stride = x.L, .y_stride = x.H });
@@ -208,7 +217,7 @@ pub fn main(init: std.process.Init) !void {
                         if (x.rows == 1) {
                             x.exk.routedGuPart(e, .{ .buf = x.exsc.x_rot_lat }, mo.gate_t, mo.up_t, mo.gate_su, mo.up_su, x.sc.ref("slots"), x.sc.ref("nslots"), .{ .buf = x.exsc.part }, x.max_slots, x.rargs);
                             x.exk.routedGuEpi(e, .{ .buf = x.exsc.part }, mo.gate_su, mo.up_su, mo.gate_svh, mo.up_svh, mo.down_suh, x.sc.ref("slots"), x.sc.ref("nslots"), x.exsc.xSumLat(), .{ .buf = x.exsc.act_rot }, x.exsc.actSum(), x.max_slots, x.rargs);
-                        } else if (x.rows <= 8) {
+                        } else if (x.rows <= 16) {
                             x.exk.routedGuVerifyPart(e, .{ .buf = x.exsc.x_rot_lat }, mo.gate_t, mo.up_t, mo.gate_su, mo.up_su, x.sc.ref("slots"), x.sc.ref("nslots"), x.sc.ref("pairs"), .{ .buf = x.exsc.part }, x.max_slots, x.rargs);
                             x.exk.routedGuVerifyEpi(e, .{ .buf = x.exsc.part }, mo.gate_su, mo.up_su, mo.gate_svh, mo.up_svh, mo.down_suh, x.sc.ref("slots"), x.sc.ref("nslots"), x.sc.ref("pairs"), x.exsc.xSumLat(), .{ .buf = x.exsc.act_rot }, x.exsc.actSum(), x.max_slots, x.rargs);
                         } else {
@@ -225,7 +234,7 @@ pub fn main(init: std.process.Init) !void {
                     .moe => |*mo| {
                         if (x.rows == 1) {
                             x.exk.routedDown(e, .{ .buf = x.exsc.act_rot }, mo.down_t, x.sc.ref("slots"), x.sc.ref("nslots"), .{ .buf = x.exsc.z_out }, false, x.max_slots, x.rargs);
-                        } else if (x.rows <= 8) {
+                        } else if (x.rows <= 16) {
                             x.exk.routedDownVerify(e, .{ .buf = x.exsc.act_rot }, mo.down_t, x.sc.ref("slots"), x.sc.ref("nslots"), .{ .buf = x.exsc.z_out }, x.max_slots, x.rargs);
                         } else {
                             x.exk.routedDown(e, .{ .buf = x.exsc.act_rot }, mo.down_t, x.sc.ref("slots"), x.sc.ref("nslots"), .{ .buf = x.exsc.z_out }, true, x.max_slots, x.rargs);
@@ -248,7 +257,7 @@ pub fn main(init: std.process.Init) !void {
             fn f(x: @TypeOf(pctx), e: mtl.ComputeEncoder) void {
                 for (x.m.layers[0..x.m.ready]) |*l| switch (l.mlp) {
                     .moe => |*mo| {
-                        if (x.rows <= 8) {
+                        if (x.rows <= 16) {
                             x.exk.preRotH(e, x.sc.ref("lat"), mo.signs_in, .{ .buf = x.exsc.x_rot_lat }, x.exsc.xSumLat(), x.rows, x.L, x.L);
                         } else {
                             x.exk.preRot(e, x.sc.ref("lat"), mo.signs_in, .{ .buf = x.exsc.x_rot_lat }, x.exsc.xSumLat(), x.rows, x.L, x.L);
@@ -256,7 +265,7 @@ pub fn main(init: std.process.Init) !void {
                         x.exk.routedCombine(e, .{ .buf = x.exsc.z_out }, x.sc.ref("where"), x.sc.ref("tids"), x.sc.ref("tw"), mo.down_sv, mo.signs_out, x.exsc.actSum(), x.sc.ref("ysum"), false, x.rows, x.L, x.c.topk, x.L, x.m.slice.owned());
                         if (x.m.runs_shared) {
                             const sa: k3.exlr8_kernels.Exlr8SharedArgs = .{ .H = x.H, .I = x.c.shared_inter, .rows = x.rows, .y_stride = x.H, .beta = x.c.situ_beta, .lin = x.c.situ_linear };
-                            if (x.rows <= 8) {
+                            if (x.rows <= 16) {
                                 x.exk.preRotH(e, x.sc.ref("xin"), mo.sh_signs_in, .{ .buf = x.exsc.x_rot_sh }, x.exsc.xSumSh(), x.rows, x.H, x.H);
                             } else {
                                 x.exk.preRot(e, x.sc.ref("xin"), mo.sh_signs_in, .{ .buf = x.exsc.x_rot_sh }, x.exsc.xSumSh(), x.rows, x.H, x.H);
@@ -264,7 +273,7 @@ pub fn main(init: std.process.Init) !void {
                             if (x.rows == 1) {
                                 x.exk.sharedGu(e, .{ .buf = x.exsc.x_rot_sh }, mo.sh_gate_t, mo.sh_up_t, mo.sh_gate_su, mo.sh_gate_svh, mo.sh_up_su, mo.sh_up_svh, mo.sh_down_suh, .{ .buf = x.exsc.part }, x.exsc.xSumSh(), .{ .buf = x.exsc.sh_act_rot }, x.exsc.shActSum(), sa);
                                 x.exk.sharedDown(e, .{ .buf = x.exsc.sh_act_rot }, mo.sh_down_t, mo.sh_down_sv, mo.sh_signs_out, .{ .buf = x.exsc.part }, x.exsc.shActSum(), x.sc.ref("sh"), false, sa);
-                            } else if (x.rows <= 8) {
+                            } else if (x.rows <= 16) {
                                 x.exk.sharedGuVerifyPart(e, .{ .buf = x.exsc.x_rot_sh }, mo.sh_gate_t, mo.sh_up_t, mo.sh_gate_su, mo.sh_up_su, .{ .buf = x.exsc.part }, sa);
                                 x.exk.sharedGuVerifyEpi(e, .{ .buf = x.exsc.part }, mo.sh_gate_su, mo.sh_up_su, mo.sh_gate_svh, mo.sh_up_svh, mo.sh_down_suh, x.exsc.xSumSh(), .{ .buf = x.exsc.sh_act_rot }, x.exsc.shActSum(), sa);
                                 x.exk.sharedDownVerifyPart(e, .{ .buf = x.exsc.sh_act_rot }, mo.sh_down_t, .{ .buf = x.exsc.part }, sa);
@@ -285,7 +294,7 @@ pub fn main(init: std.process.Init) !void {
                     .moe => |*mo| {
                         if (x.rows == 1) {
                             x.exk.routerPlanR1(e, x.sc.ref("rlogits"), .{ .buf = mo.bias }, x.sc.ref("tids"), x.sc.ref("tw"), x.sc.ref("slots"), x.sc.ref("nslots"), x.sc.ref("pairs"), x.sc.ref("where"), .{ .experts = x.c.experts, .topk = x.c.topk });
-                        } else if (x.rows <= 8) {
+                        } else if (x.rows <= 16) {
                             x.exk.routeTopkFast(e, x.sc.ref("rlogits"), .{ .buf = mo.bias }, x.sc.ref("tids"), x.sc.ref("tw"), x.rows, .{ .experts = x.c.experts, .topk = x.c.topk });
                             x.exk.planFast(e, x.sc.ref("tids"), x.sc.ref("slots"), x.sc.ref("nslots"), x.sc.ref("pairs"), x.sc.ref("where"), x.c.experts, x.c.topk, x.rows);
                         } else {
@@ -297,7 +306,7 @@ pub fn main(init: std.process.Init) !void {
                 };
             }
         }.f);
-        const t_rgu_epi = if (prof_rows <= 8) timePass(queue, pctx, struct {
+        const t_rgu_epi = if (prof_rows <= 16) timePass(queue, pctx, struct {
             fn f(x: @TypeOf(pctx), e: mtl.ComputeEncoder) void {
                 for (x.m.layers[0..x.m.ready]) |*l| switch (l.mlp) {
                     .moe => |*mo| {
@@ -578,6 +587,47 @@ pub fn main(init: std.process.Init) !void {
                 toF32(ref_y[0]), toF32(ref_y[1]), toF32(ref_y[2]), toF32(ref_y[3]),
                 toF32(got_y[0]), toF32(got_y[1]), toF32(got_y[2]), toF32(got_y[3]),
             });
+            // Also verify q4_mma16 vs q4_r8 on 13 rows!
+            const test_rows16: u32 = 13;
+            const x16 = sc.xin.slice(u16, test_rows16 * K_test);
+            for (x16, 0..) |*v, idx| v.* = fromF32(@sin(@as(f32, @floatFromInt(idx % 997)) * 0.013) * 0.5);
+            const cb16 = queue.commandBuffer();
+            const e16 = cb16.compute(.serial);
+            const qargs16: k3.exlr8_kernels.Q8RowsArgs = .{ .K = K_test, .N = N_test, .rows = test_rows16, .x_stride = K_test, .y_stride = N_test };
+            e16.setPipeline(exk.q4_rows_bf16[3]);
+            e16.setBuffer(sc.xin, 0, 0);
+            e16.setBuffer(qmat.q, 0, 1);
+            e16.setBuffer(qmat.s, 0, 2);
+            e16.setBuffer(sc.proj, 0, 3);
+            e16.setValue(qargs16, 4);
+            e16.dispatchGroups(mtl.Size.of((N_test + 15) / 16, 1, 1), mtl.Size.of(128, 1, 1));
+            e16.setPipeline(exk.q4_rows_mma16_bf16);
+            e16.setBuffer(sc.xin, 0, 0);
+            e16.setBuffer(qmat.q, 0, 1);
+            e16.setBuffer(qmat.s, 0, 2);
+            e16.setBuffer(sc.g2, 0, 3);
+            e16.setValue(qargs16, 4);
+            e16.dispatchGroups(mtl.Size.of((N_test + 15) / 16, 1, 1), mtl.Size.of(128, 1, 1));
+            e16.end();
+            cb16.commit();
+            cb16.wait();
+            const ref16 = sc.proj.slice(u16, test_rows16 * N_test);
+            const got16 = sc.g2.slice(u16, test_rows16 * N_test);
+            var max_d16: f32 = 0;
+            var dot16: f64 = 0;
+            var na16: f64 = 0;
+            var nb16: f64 = 0;
+            for (ref16, got16) |a, b| {
+                const fa = toF32(a);
+                const fb = toF32(b);
+                max_d16 = @max(max_d16, @abs(fa - fb));
+                dot16 += @as(f64, fa) * @as(f64, fb);
+                na16 += @as(f64, fa) * @as(f64, fa);
+                nb16 += @as(f64, fb) * @as(f64, fb);
+            }
+            const cos16 = dot16 / (@sqrt(na16) * @sqrt(nb16));
+            std.debug.print("CHECK q4_mma16 vs q4_r8 (13x12288x7168): cos={d:.6} max_abs={d:.5}\n", .{ cos16, max_d16 });
+            if (cos16 < 0.9999) return error.Mma16ParityFailed;
         }
         for (0..4) |pass| {
             const nrep: usize = if (pass == 0) 2 else reps;
@@ -765,13 +815,13 @@ pub fn main(init: std.process.Init) !void {
     const cos = dot / (@sqrt(na) * @sqrt(nb));
     std.debug.print("Q8 vs BF16 ({d}L logits): cos={d:.6} max_abs={d:.4}\n", .{ nlayers, cos, max_err });
 
-    // 5. Bit-exact Tree-KDA + Tree-MLA + Compaction + Non-contiguous kept_path Replay Parity Check!
+    // 5. Bit-exact 16-Node Tree-KDA (7 COW slots) + Tree-MLA + Compaction + Non-contiguous kept_path Replay Parity Check!
     {
         const v_sz = mq8.c.vocab;
         const tree_prefix = [_]u32{ 163584, 728, 374, 264, 1296 };
-        const tree_ids = [_]u32{ 1008, 2500, 314, 1592, 6535, 2001, 4096, 8192 };
-        const tree_parents = [_]i32{ -1, 0, 1, 2, 0, 4, 0, 1 };
-        const win_path = [_]u32{ 0, 4, 5 }; // Non-contiguous branch B!
+        const tree_ids = [_]u32{ 1008, 2500, 314, 1592, 6535, 2001, 4096, 8192, 500, 600, 700, 800, 900, 1000, 1100, 1200 };
+        const tree_parents = [_]i32{ -1, 0, 1, 2, 0, 4, 0, 1, 4, 2, 5, 6, 6, 8, 10, 12 };
+        const win_path = [_]u32{ 0, 4, 5, 10, 14 }; // Deep non-contiguous branch B!
         const follow_tok: u32 = 9999;
 
         st_q8.reset(0);
@@ -779,7 +829,7 @@ pub fn main(init: std.process.Init) !void {
         _ = try mq8.runForward(queue, &k, &exk, &sc_q8, &exsc_q8, &st_q8, null, 96);
         st_q8.advance(0, tree_prefix.len, true, tree_prefix.len);
 
-        // Run branching 8-node tree verify (commit=false)
+        // Run branching 16-node tree verify (commit=false) — exercises mma16 + 7-slot COW + 2-pass shared_v!
         try sc_q8.load(&st_q8, &.{.{ .slot = 0, .rows = tree_ids.len, .commit = false }}, &tree_ids);
         _ = try mq8.runForwardTree(queue, &k, &exk, &sc_q8, &exsc_q8, &st_q8, null, 96, null, .{
             .parents = &tree_parents,
@@ -790,7 +840,7 @@ pub fn main(init: std.process.Init) !void {
         const tree_toks = try gpa.dupe(u32, sc_q8.tokens.slice(u32, tree_ids.len));
         defer gpa.free(tree_toks);
 
-        // Compact MLA + advancePath for non-contiguous winning branch [0, 4, 5], then step follow_tok!
+        // Compact MLA + advancePath for non-contiguous winning branch [0, 4, 5, 10, 14], then step follow_tok!
         try mq8.compactMla(queue, &exk, &st_q8, 0, tree_prefix.len, &win_path);
         st_q8.advancePath(0, tree_ids.len, &win_path);
         try sc_q8.load(&st_q8, &.{.{ .slot = 0, .rows = 1, .commit = true }}, &.{follow_tok});
@@ -800,7 +850,6 @@ pub fn main(init: std.process.Init) !void {
         defer gpa.free(follow_tree_logits);
         const follow_tree_tok = sc_q8.tokens.slice(u32, 1)[0];
 
-        // Reference sequential 1-row runs for every node in the tree + follow_tok!
         const checkNode = struct {
             fn cmp(a: []const u16, b: []const u16) struct { cos: f64, max_abs: f64 } {
                 var d: f64 = 0;
@@ -823,7 +872,6 @@ pub fn main(init: std.process.Init) !void {
         var worst_err: f64 = 0.0;
         var all_argmax_ok = true;
         for (0..tree_ids.len) |node| {
-            // Reconstruct root->node token sequence
             var rev: [16]u32 = undefined;
             var rlen: usize = 0;
             var cur: i32 = @intCast(node);
@@ -851,11 +899,10 @@ pub fn main(init: std.process.Init) !void {
             worst_cos = @min(worst_cos, m.cos);
             worst_err = @max(worst_err, m.max_abs);
             if (tree_toks[node] != ref_t) all_argmax_ok = false;
-            std.debug.print("  TREE node {d} (p={d}): cos={d:.6} max_abs={d:.4} argmax tree={d} ref={d}\n", .{
+            std.debug.print("  TREE16 node {d:2} (p={d:2}): cos={d:.6} max_abs={d:.4} argmax tree={d} ref={d}\n", .{
                 node, tree_parents[node], m.cos, m.max_abs, tree_toks[node], ref_t,
             });
-            if (node == 5) {
-                // Step follow_tok on reference Branch B!
+            if (node == 14) {
                 try sc_q8.load(&st_q8, &.{.{ .slot = 0, .rows = 1, .commit = true }}, &.{follow_tok});
                 _ = try mq8.runForward(queue, &k, &exk, &sc_q8, &exsc_q8, &st_q8, null, 96);
                 st_q8.advance(0, 1, true, 1);
@@ -864,48 +911,57 @@ pub fn main(init: std.process.Init) !void {
                 worst_cos = @min(worst_cos, mf.cos);
                 worst_err = @max(worst_err, mf.max_abs);
                 if (follow_tree_tok != ref_ft) all_argmax_ok = false;
-                std.debug.print("  TREE post-compact follow [0,4,5]+9999: cos={d:.6} max_abs={d:.4} argmax tree={d} ref={d}\n", .{
+                std.debug.print("  TREE16 post-compact follow [0,4,5,10,14]+9999: cos={d:.6} max_abs={d:.4} argmax tree={d} ref={d}\n", .{
                     mf.cos, mf.max_abs, follow_tree_tok, ref_ft,
                 });
             }
         }
         var tree_vs_lin_ok = true;
         var worst_lin_err: f64 = 0;
-        // Also compare Tree Branch A [0,1,2,3] against standard linear 4-row verify (same mma8/verify kernels!)
+        // Compare Tree Branch A [0,1,2,3] against 16-row padded linear verify (SAME mma16 kernels -> MUST be bit-exact 0.0000!)
         st_q8.reset(0);
         try sc_q8.load(&st_q8, &.{.{ .slot = 0, .rows = tree_prefix.len, .commit = true }}, &tree_prefix);
         _ = try mq8.runForward(queue, &k, &exk, &sc_q8, &exsc_q8, &st_q8, null, 96);
         st_q8.advance(0, tree_prefix.len, true, tree_prefix.len);
-        const branch_a = [_]u32{ 1008, 2500, 314, 1592 };
+        const branch_a = [_]u32{ 1008, 2500, 314, 1592, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
         try sc_q8.load(&st_q8, &.{.{ .slot = 0, .rows = branch_a.len, .commit = false }}, &branch_a);
         _ = try mq8.runForward(queue, &k, &exk, &sc_q8, &exsc_q8, &st_q8, null, 96);
-        for (0..branch_a.len) |bi| {
+        for (0..4) |bi| {
             const lin_l = sc_q8.logits.slice(u16, branch_a.len * v_sz)[bi * v_sz ..][0..v_sz];
             const ml = checkNode(tree_logits[bi * v_sz ..][0..v_sz], lin_l);
             const lin_t = sc_q8.tokens.slice(u32, branch_a.len)[bi];
             worst_lin_err = @max(worst_lin_err, ml.max_abs);
             if (tree_toks[bi] != lin_t or ml.cos < 0.99999) tree_vs_lin_ok = false;
-            std.debug.print("  TREE vs LINEAR-4 node {d}: cos={d:.6} max_abs={d:.4} argmax tree={d} lin={d}\n", .{ bi, ml.cos, ml.max_abs, tree_toks[bi], lin_t });
+            std.debug.print("  TREE16 vs LINEAR-16(A) node {d}: cos={d:.6} max_abs={d:.4} argmax tree={d} lin={d}\n", .{ bi, ml.cos, ml.max_abs, tree_toks[bi], lin_t });
         }
 
-        // Also compare Tree Branch B [0,4,5] against standard linear 3-row verify!
-        st_q8.reset(0);
-        try sc_q8.load(&st_q8, &.{.{ .slot = 0, .rows = tree_prefix.len, .commit = true }}, &tree_prefix);
-        _ = try mq8.runForward(queue, &k, &exk, &sc_q8, &exsc_q8, &st_q8, null, 96);
-        st_q8.advance(0, tree_prefix.len, true, tree_prefix.len);
-        const branch_b = [_]u32{ 1008, 6535, 2001 };
-        try sc_q8.load(&st_q8, &.{.{ .slot = 0, .rows = branch_b.len, .commit = false }}, &branch_b);
-        _ = try mq8.runForward(queue, &k, &exk, &sc_q8, &exsc_q8, &st_q8, null, 96);
-        for ([_]usize{ 0, 4, 5 }, 0..) |ti, bi| {
-            const lin_l = sc_q8.logits.slice(u16, branch_b.len * v_sz)[bi * v_sz ..][0..v_sz];
-            const ml = checkNode(tree_logits[ti * v_sz ..][0..v_sz], lin_l);
-            const lin_t = sc_q8.tokens.slice(u32, branch_b.len)[bi];
-            worst_lin_err = @max(worst_lin_err, ml.max_abs);
-            if (tree_toks[ti] != lin_t or ml.cos < 0.99999) tree_vs_lin_ok = false;
-            std.debug.print("  TREE vs LINEAR-3 node {d}: cos={d:.6} max_abs={d:.4} argmax tree={d} lin={d}\n", .{ ti, ml.cos, ml.max_abs, tree_toks[ti], lin_t });
+        // Compare Tree Branch B [0,4,5,10,14] AND Branch C [0,4,8,13] against 16-row padded linear verify!
+        const branches = [_]struct { name: []const u8, idxs: []const usize, toks: []const u32 }{
+            .{ .name = "B[0,4,5,10,14]", .idxs = &.{ 0, 4, 5, 10, 14 }, .toks = &.{ 1008, 6535, 2001, 700, 1100 } },
+            .{ .name = "C[0,4,8,13]", .idxs = &.{ 0, 4, 8, 13 }, .toks = &.{ 1008, 6535, 500, 1000 } },
+            .{ .name = "D[0,6,12,15]", .idxs = &.{ 0, 6, 12, 15 }, .toks = &.{ 1008, 4096, 900, 1200 } },
+            .{ .name = "E[0,1,7]", .idxs = &.{ 0, 1, 7 }, .toks = &.{ 1008, 2500, 8192 } },
+        };
+        for (branches) |br| {
+            st_q8.reset(0);
+            try sc_q8.load(&st_q8, &.{.{ .slot = 0, .rows = tree_prefix.len, .commit = true }}, &tree_prefix);
+            _ = try mq8.runForward(queue, &k, &exk, &sc_q8, &exsc_q8, &st_q8, null, 96);
+            st_q8.advance(0, tree_prefix.len, true, tree_prefix.len);
+            var pad: [16]u32 = @splat(1);
+            @memcpy(pad[0..br.toks.len], br.toks);
+            try sc_q8.load(&st_q8, &.{.{ .slot = 0, .rows = 16, .commit = false }}, &pad);
+            _ = try mq8.runForward(queue, &k, &exk, &sc_q8, &exsc_q8, &st_q8, null, 96);
+            for (br.idxs, 0..) |ti, bi| {
+                const lin_l = sc_q8.logits.slice(u16, 16 * v_sz)[bi * v_sz ..][0..v_sz];
+                const ml = checkNode(tree_logits[ti * v_sz ..][0..v_sz], lin_l);
+                const lin_t = sc_q8.tokens.slice(u32, 16)[bi];
+                worst_lin_err = @max(worst_lin_err, ml.max_abs);
+                if (tree_toks[ti] != lin_t or ml.cos < 0.99999) tree_vs_lin_ok = false;
+                std.debug.print("  TREE16 vs LINEAR-16({s}) node {d}: cos={d:.6} max_abs={d:.4} argmax tree={d} lin={d}\n", .{ br.name, ti, ml.cos, ml.max_abs, tree_toks[ti], lin_t });
+            }
         }
 
-        std.debug.print("CHECK TREE-8node + COMPACT ({d}L): tree_vs_lin_max_abs={d:.4} tree_vs_lin_ok={any} (vs_r1 worst_cos={d:.6})\n", .{
+        std.debug.print("CHECK TREE-16node + COMPACT ({d}L): tree_vs_lin_max_abs={d:.4} tree_vs_lin_ok={any} (vs_r1 worst_cos={d:.6})\n", .{
             nlayers, worst_lin_err, tree_vs_lin_ok, worst_cos,
         });
         if (!tree_vs_lin_ok) return error.TreeParityFailed;

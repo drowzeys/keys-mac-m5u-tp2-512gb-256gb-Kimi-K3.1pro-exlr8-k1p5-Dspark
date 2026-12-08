@@ -117,6 +117,8 @@ pub const Exlr8Kernels = struct {
     q8_slice_mma: mtl.Pipeline,
     q8_rows_mma8_bf16: mtl.Pipeline,
     q8_rows_mma8_f32: mtl.Pipeline,
+    q8_rows_mma16_bf16: mtl.Pipeline,
+    q8_rows_mma16_f32: mtl.Pipeline,
     q4_quantize: mtl.Pipeline,
     q4_rows_bf16: [4]mtl.Pipeline,
     q4_rows_f32: [4]mtl.Pipeline,
@@ -128,6 +130,11 @@ pub const Exlr8Kernels = struct {
     q4_rows_mma8_f32: mtl.Pipeline,
     q4_rows_add_mma8: mtl.Pipeline,
     q4_qkvg_mma8: mtl.Pipeline,
+    q4_rows_mma16_bf16: mtl.Pipeline,
+    q4_rows_mma16_f32: mtl.Pipeline,
+    q4_rows_add_mma16: mtl.Pipeline,
+    q4_qkvg_mma16: mtl.Pipeline,
+    bf16_k128_mma: mtl.Pipeline,
     dsa_key: mtl.Pipeline,
     dsa_scores: mtl.Pipeline,
     dsa_topk: mtl.Pipeline,
@@ -187,12 +194,19 @@ pub const Exlr8Kernels = struct {
         k.q8_slice_mma = try mtl.Pipeline.init(device, lib, "k3_q8_slice_mma", false);
         k.q8_rows_mma8_bf16 = try mtl.Pipeline.init(device, lib, "k3_q8_rows_mma8_bf16", false);
         k.q8_rows_mma8_f32 = try mtl.Pipeline.init(device, lib, "k3_q8_rows_mma8_f32", false);
+        k.q8_rows_mma16_bf16 = try mtl.Pipeline.init(device, lib, "k3_q8_rows_mma16_bf16", false);
+        k.q8_rows_mma16_f32 = try mtl.Pipeline.init(device, lib, "k3_q8_rows_mma16_f32", false);
         k.q4_quantize = try mtl.Pipeline.init(device, lib, "k3_q4_quantize", false);
         k.q4_slice_mma = try mtl.Pipeline.init(device, lib, "k3_q4_slice_mma", false);
         k.q4_rows_mma8_bf16 = try mtl.Pipeline.init(device, lib, "k3_q4_rows_mma8_bf16", false);
         k.q4_rows_mma8_f32 = try mtl.Pipeline.init(device, lib, "k3_q4_rows_mma8_f32", false);
         k.q4_rows_add_mma8 = try mtl.Pipeline.init(device, lib, "k3_q4_rows_add_mma8", false);
         k.q4_qkvg_mma8 = try mtl.Pipeline.init(device, lib, "k3_q4_qkvg_mma8", false);
+        k.q4_rows_mma16_bf16 = try mtl.Pipeline.init(device, lib, "k3_q4_rows_mma16_bf16", false);
+        k.q4_rows_mma16_f32 = try mtl.Pipeline.init(device, lib, "k3_q4_rows_mma16_f32", false);
+        k.q4_rows_add_mma16 = try mtl.Pipeline.init(device, lib, "k3_q4_rows_add_mma16", false);
+        k.q4_qkvg_mma16 = try mtl.Pipeline.init(device, lib, "k3_q4_qkvg_mma16", false);
+        k.bf16_k128_mma = try mtl.Pipeline.init(device, lib, "k3_bf16_k128_mma", false);
         k.dsa_key = try mtl.Pipeline.init(device, lib, "k3_dsa_key", false);
         k.dsa_scores = try mtl.Pipeline.init(device, lib, "k3_dsa_scores", false);
         k.dsa_topk = try mtl.Pipeline.init(device, lib, "k3_dsa_topk", false);
@@ -267,12 +281,19 @@ pub const Exlr8Kernels = struct {
         k.q8_slice_mma.deinit();
         k.q8_rows_mma8_bf16.deinit();
         k.q8_rows_mma8_f32.deinit();
+        k.q8_rows_mma16_bf16.deinit();
+        k.q8_rows_mma16_f32.deinit();
         k.q4_quantize.deinit();
         k.q4_slice_mma.deinit();
         k.q4_rows_mma8_bf16.deinit();
         k.q4_rows_mma8_f32.deinit();
         k.q4_rows_add_mma8.deinit();
         k.q4_qkvg_mma8.deinit();
+        k.q4_rows_mma16_bf16.deinit();
+        k.q4_rows_mma16_f32.deinit();
+        k.q4_rows_add_mma16.deinit();
+        k.q4_qkvg_mma16.deinit();
+        k.bf16_k128_mma.deinit();
         k.dsa_key.deinit();
         k.dsa_scores.deinit();
         k.dsa_topk.deinit();
@@ -479,12 +500,18 @@ pub const Exlr8Kernels = struct {
         e.dispatchGroups(mtl.Size.of(a.H / 128, max_slots, 1), mtl.Size.of(128, 1, 1));
     }
 
+    /// Row groups of the NR=2/4/8 shared verify kernels: one below 9 rows, two for 9..16.
+    fn sharedRowGroups(rows: u32) u32 {
+        return if (rows <= 8) 1 else (rows + 7) / 8;
+    }
+
     pub fn sharedGuVerifyPart(k: *const Exlr8Kernels, e: mtl.ComputeEncoder, x_rot: Ref, gate_t: Ref, up_t: Ref, gate_su: Ref, up_su: Ref, part: Ref, a: Exlr8SharedArgs) void {
         const idx: usize = if (a.rows <= 2) 0 else if (a.rows <= 4) 1 else 2;
         e.setPipeline(k.shared_gu_v_part[idx]);
         bind(e, .{ x_rot, gate_t, up_t, gate_su, up_su, part });
         e.setValue(a, 6);
-        e.dispatchGroups(mtl.Size.of(a.I / 128, 8, 2), mtl.Size.of(128, 1, 1));
+        // rows 9..16: two row groups of 8 in parallel threadgroups (grid y = 8 * groups).
+        e.dispatchGroups(mtl.Size.of(a.I / 128, 8 * sharedRowGroups(a.rows), 2), mtl.Size.of(128, 1, 1));
     }
 
     pub fn sharedGuVerifyEpi(k: *const Exlr8Kernels, e: mtl.ComputeEncoder, part: Ref, gate_su: Ref, up_su: Ref, gate_svh: Ref, up_svh: Ref, down_suh: Ref, x_sum: Ref, act_rot: Ref, sh_act_sum: Ref, a: Exlr8SharedArgs) void {
@@ -499,7 +526,7 @@ pub const Exlr8Kernels = struct {
         e.setPipeline(k.shared_down_v_part[idx]);
         bind(e, .{ act_rot, down_t, part });
         e.setValue(a, 3);
-        e.dispatchGroups(mtl.Size.of(a.H / 128, 8, 1), mtl.Size.of(128, 1, 1));
+        e.dispatchGroups(mtl.Size.of(a.H / 128, 8 * sharedRowGroups(a.rows), 1), mtl.Size.of(128, 1, 1));
     }
 
     pub fn sharedDownVerifyEpi(k: *const Exlr8Kernels, e: mtl.ComputeEncoder, part: Ref, down_sv: Ref, signs_out: Ref, sh_act_sum: Ref, y: Ref, f32_out: bool, a: Exlr8SharedArgs) void {
@@ -527,7 +554,7 @@ pub const Exlr8Kernels = struct {
         y_stride: u32,
         owned_halves: u32,
     ) void {
-        const bias_halves: u32 = if (rows <= 8) owned_halves else 0;
+        const bias_halves: u32 = if (rows <= 16) owned_halves else 0;
         e.setPipeline(if (f32_out) k.routed_combine_f32 else k.routed_combine_bf16);
         bind(e, .{ z_out, where, tids, tw, down_sv, signs_out, act_sum, y });
         e.setValue([4]u32{ H, topk, y_stride, bias_halves }, 8);
@@ -621,19 +648,26 @@ pub const Exlr8Kernels = struct {
         e.dispatchGroups(mtl.Size.of(a.K / 32, a.N, 1), mtl.Size.of(32, 1, 1));
     }
 
-    /// Q8 matrix multiply: uses 1-row-per-TG split-K for tiny N (rows==1, N<=1536), fast scalar for rows<16, MMA for rows>=16!
+    /// Q8 matrix multiply: 1-row-per-TG for small N (rows<=8 N<=1536, or rows<=16 N<=256), concurrent-safe mma8/mma16 for rows=3..16, Metal 4 slice_mma for rows>16!
     pub fn q8Rows(k: *const Exlr8Kernels, base: *const kernels.Kernels, e: mtl.ComputeEncoder, x: Ref, wq: Ref, ws: Ref, y: Ref, part: Ref, f32_out: bool, args: Q8RowsArgs) void {
         var a = args;
         if (a.w_stride == 0) a.w_stride = a.K;
-        if (a.rows >= kernels.mma_rows and a.K % 256 == 0 and a.N % 64 == 0) {
+        if (a.rows > 16 and a.K % 256 == 0) {
             return k.q8Sliced(base, e, x, wq, ws, null, null, y, part, f32_out, a);
         }
-        if (a.rows <= 8 and a.N <= 1536 and a.K % 256 == 0) {
+        if (((a.rows <= 8 and a.N <= 1536) or (a.rows <= 16 and a.N <= 256)) and a.K % 256 == 0) {
             const rb = rowBlock(a.rows);
             e.setPipeline(if (f32_out) k.q8_rows_small_f32[rb] else k.q8_rows_small_bf16[rb]);
             bind(e, .{ x, wq, ws, y });
             e.setValue(a, 4);
             e.dispatchGroups(mtl.Size.of(a.N, 1, 1), mtl.Size.of(256, 1, 1));
+            return;
+        }
+        if (a.rows >= 9 and a.rows <= 16 and a.K % 256 == 0 and a.x_stride % 8 == 0) {
+            e.setPipeline(if (f32_out) k.q8_rows_mma16_f32 else k.q8_rows_mma16_bf16);
+            bind(e, .{ x, wq, ws, y });
+            e.setValue(a, 4);
+            e.dispatchGroups(mtl.Size.of((a.N + 15) / 16, 1, 1), mtl.Size.of(128, 1, 1));
             return;
         }
         if (a.rows >= 3 and a.rows <= 8 and a.K % 256 == 0 and a.x_stride % 8 == 0) {
@@ -652,7 +686,7 @@ pub const Exlr8Kernels = struct {
     pub fn q8Glu(k: *const Exlr8Kernels, base: *const kernels.Kernels, e: mtl.ComputeEncoder, x: Ref, gq: Ref, gs: Ref, uq: Ref, us: Ref, y: Ref, part: Ref, args: Q8RowsArgs) void {
         var a = args;
         if (a.w_stride == 0) a.w_stride = a.K;
-        if (a.rows >= kernels.mma_rows and a.K % 256 == 0 and a.N % 32 == 0) {
+        if (a.rows > 16 and a.K % 256 == 0 and a.N % 32 == 0) {
             return k.q8Sliced(base, e, x, gq, gs, uq, us, y, part, false, a);
         }
         e.setPipeline(k.q8_glu[rowBlock(a.rows)]);
@@ -709,8 +743,15 @@ pub const Exlr8Kernels = struct {
     pub fn q4Rows(k: *const Exlr8Kernels, base: *const kernels.Kernels, e: mtl.ComputeEncoder, x: Ref, wq: Ref, ws: Ref, y: Ref, part: Ref, f32_out: bool, args: Q8RowsArgs) void {
         var a = args;
         if (a.w_stride == 0) a.w_stride = a.K;
-        if (a.rows >= kernels.mma_rows and a.K % 256 == 0 and a.N % 64 == 0) {
+        if (a.rows > 16 and a.K % 256 == 0) {
             return k.q4Sliced(base, e, x, wq, ws, null, null, y, part, f32_out, a);
+        }
+        if (a.rows >= 9 and a.rows <= 16 and a.K % 512 == 0 and a.x_stride % 8 == 0) {
+            e.setPipeline(if (f32_out) k.q4_rows_mma16_f32 else k.q4_rows_mma16_bf16);
+            bind(e, .{ x, wq, ws, y });
+            e.setValue(a, 4);
+            e.dispatchGroups(mtl.Size.of((a.N + 15) / 16, 1, 1), mtl.Size.of(128, 1, 1));
+            return;
         }
         if (a.rows >= 3 and a.rows <= 8 and a.K % 512 == 0 and a.x_stride % 8 == 0) {
             e.setPipeline(if (f32_out) k.q4_rows_mma8_f32 else k.q4_rows_mma8_bf16);
@@ -728,6 +769,13 @@ pub const Exlr8Kernels = struct {
     pub fn q4RowsAdd(k: *const Exlr8Kernels, e: mtl.ComputeEncoder, x: Ref, wq: Ref, ws: Ref, add: Ref, y: Ref, args: Q8RowsArgs) void {
         var a = args;
         if (a.w_stride == 0) a.w_stride = a.K;
+        if (a.rows >= 9 and a.rows <= 16 and a.K % 512 == 0 and a.x_stride % 8 == 0) {
+            e.setPipeline(k.q4_rows_add_mma16);
+            bind(e, .{ x, wq, ws, add, y });
+            e.setValue(a, 5);
+            e.dispatchGroups(mtl.Size.of((a.N + 15) / 16, 1, 1), mtl.Size.of(128, 1, 1));
+            return;
+        }
         if (a.rows >= 3 and a.rows <= 8 and a.K % 512 == 0 and a.x_stride % 8 == 0) {
             e.setPipeline(k.q4_rows_add_mma8);
             bind(e, .{ x, wq, ws, add, y });
@@ -759,6 +807,13 @@ pub const Exlr8Kernels = struct {
     ) void {
         var a = args;
         if (a.w_stride == 0) a.w_stride = a.K;
+        if (a.rows >= 9 and a.rows <= 16 and a.K % 512 == 0 and a.x_stride % 8 == 0) {
+            e.setPipeline(k.q4_qkvg_mma16);
+            bind(e, .{ x, qq, qs, kq, ks, vq, vs, gq, gs, proj, gout });
+            e.setValue(a, 11);
+            e.dispatchGroups(mtl.Size.of(4 * (a.N / 16), 1, 1), mtl.Size.of(128, 1, 1));
+            return;
+        }
         if (a.rows >= 3 and a.rows <= 8 and a.K % 512 == 0 and a.x_stride % 8 == 0) {
             e.setPipeline(k.q4_qkvg_mma8);
             bind(e, .{ x, qq, qs, kq, ks, vq, vs, gq, gs, proj, gout });
@@ -775,7 +830,7 @@ pub const Exlr8Kernels = struct {
     pub fn q4Glu(k: *const Exlr8Kernels, base: *const kernels.Kernels, e: mtl.ComputeEncoder, x: Ref, gq: Ref, gs: Ref, uq: Ref, us: Ref, y: Ref, part: Ref, args: Q8RowsArgs) void {
         var a = args;
         if (a.w_stride == 0) a.w_stride = a.K;
-        if (a.rows >= kernels.mma_rows and a.K % 256 == 0 and a.N % 32 == 0) {
+        if (a.rows > 16 and a.K % 256 == 0 and a.N % 32 == 0) {
             return k.q4Sliced(base, e, x, gq, gs, uq, us, y, part, false, a);
         }
         e.setPipeline(k.q4_glu[rowBlock(a.rows)]);
@@ -1069,5 +1124,12 @@ pub const Exlr8Kernels = struct {
         e.setPipeline(k.mla_compact);
         e.setValue(a, 0);
         e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(256, 1, 1));
+    }
+
+    pub fn bf16K128Mma(k: *const Exlr8Kernels, e: mtl.ComputeEncoder, x: Ref, w: Ref, y: Ref, args: Q8RowsArgs) void {
+        e.setPipeline(k.bf16_k128_mma);
+        bind(e, .{ x, w, y });
+        e.setValue(args, 3);
+        e.dispatchGroups(mtl.Size.of((args.N + 63) / 64, (args.rows + 63) / 64, 1), mtl.Size.of(128, 1, 1));
     }
 };

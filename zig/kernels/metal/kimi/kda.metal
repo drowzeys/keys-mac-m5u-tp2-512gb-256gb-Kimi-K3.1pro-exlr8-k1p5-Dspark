@@ -163,7 +163,7 @@ kernel void k3_kda(device const bfloat* proj [[buffer(0)]], device const bfloat*
 // and non-contiguous kept_path replay from the previous tree round.
 // ============================================================================
 constant constexpr uint TKDA_MAX_NODES = 16u;
-constant constexpr uint TKDA_MAX_SLOTS = 5u;
+constant constexpr uint TKDA_MAX_SLOTS = 7u;
 constant constexpr uchar TKDA_NONE = 255u;
 
 struct KdaTreeMeta {

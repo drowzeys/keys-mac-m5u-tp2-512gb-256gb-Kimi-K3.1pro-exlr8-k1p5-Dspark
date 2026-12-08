@@ -1,43 +1,65 @@
 # Kimi-K3.1-Pro (2.8T / 104B Active, EXLR8 K1.5/K2) + Native Metal DSpark on Dual M5 Ultra Mac Studios (`512 GB + 256 GB`, TP=2)
 
-**Run the full 93-layer 2.8-trillion-parameter `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` Mixture-of-Experts model (896 routed experts/layer, top-16 + shared expert, 70 KDA + 23 MLA/DSA sparse layers) natively across a 512 GB + 256 GB M5 Ultra Mac Studio pair (`TP=2` over 4× Thunderbolt 5 RDMA) with lossless Rank-0 local [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) Best-First Markov `SpecTree` speculative decoding, Zero-Spill COW `Tree-KDA` + `Tree-MLA/Tree-DSA`, Metal 4 `mpp::tensor_ops::matmul2d` Neural Accelerator prefill (`gpu_rows=1024`), and TP=2 exact prefix caching — up to `38.16–38.59 tok/s` refactor (peaking `42 tok/s`), `32.37–33.99 tok/s` Python codegen, `27.39–28.10 tok/s` reasoning, `23.83 tok/s` prose / `23.78 tok/s` 4.2K long-context decode, `117.4–120.8 tok/s` cold prefill (`+43%` vs `v1.2/v1.3`, `3.36×` vs `v1.1`), `1.84 s` cached Turn 2+ TTFT (`99.8%` prefix hit), and `12 s` warm load time.**
+**Run the full 93-layer 2.8-trillion-parameter `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` Mixture-of-Experts model (896 routed experts/layer, top-16 + shared expert, 70 KDA + 23 MLA/DSA sparse layers) natively across a 512 GB + 256 GB M5 Ultra Mac Studio pair (`TP=2` over 4× Thunderbolt 5 RDMA) with Rank-0 local [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) speculative decoding (tree drafts below 2K context, linear chains above), TP=2 exact prefix caching, and Metal 4 `matmul2d` prefill in TensorFold's native Metal engine. Measured on the same pair, same day, same harness as `v1.3`: cold prefill `+48–56%` (`84 → 125–140 tok/s`; a 15.3K-token agent prompt goes from `181.8 s` to `123.0 s`), decode `+6.6–7.5%` on code and refactor (`35.8` / `40.4 tok/s`), `+2.6%` reasoning, `+5%` on 4.2K long-context decode, prose and long agent turns unchanged.**
 
-Prebuilt zero-build macOS ARM64 binaries (`tensorfold-native` **1.4.0**, `tf-k3-pair-test`, `tf-k3-exlr8-check`) are attached in Release [`v1.4`](https://github.com/drowzeys/keys-mac-m5u-tp2-512gb-256gb-Kimi-K3.1pro-exlr8-k1p5-Dspark/releases/tag/v1.4) (built on upstream **TensorFold `v1.4.0`** with all Tessera-inspired Metal 4 + SpecTree + Tree-KDA/MLA + 4-row `K=1.5` verify upgrades) so you can serve immediately without installing Zig or Xcode.
+Prebuilt macOS ARM64 binaries (`tensorfold-native` **1.4.0**, `tf-k3-pair-test`, `tf-k3-exlr8-check`) for the latest published release are attached to [Releases](https://github.com/drowzeys/keys-mac-m5u-tp2-512gb-256gb-Kimi-K3.1pro-exlr8-k1p5-Dspark/releases), so you can serve without installing Zig or Xcode.
 
 ---
 
-## Verified Live OpenAI API Server Benchmarks (`tensorfold-native` `1.4.0` / recipe `v1.4`, 93 Layers, Asymmetric `512 GB + 256 GB` TP=2)
+## Live OpenAI API Server Benchmarks (`v1.4` vs `v1.3`, 93 Layers, Asymmetric `512 GB + 256 GB` TP=2)
 
 **Hardware**: Mac A (`512 GB` M5 Ultra, Rank 0: `16/24` routed halves + `3.22 GiB` local Q8-backbone/Q4-head DSpark drafter) + Mac B (`256 GB` M5 Ultra, Rank 1: `8/24` routed halves + `48`-half K2.0 shared expert), bonded over **4× Thunderbolt 5 RDMA (`mcdma-fabric`)**.  
-**Checkpoints**: [`kindlingai/Kimi-K3.1-Pro-exlr8-k1p5`](https://huggingface.co/kindlingai/Kimi-K3.1-Pro-exlr8-k1p5) (EXLR8 v4 `pmul1x-f16`, K1.5 routed + K2.0 shared, quantized Q4/Q8 dense) + [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) (5L Qwen3 GQA + Markov rank-512 + confidence head, Rank 0 only).
+**Checkpoints**: [`kindlingai/Kimi-K3.1-Pro-exlr8-k1p5`](https://huggingface.co/kindlingai/Kimi-K3.1-Pro-exlr8-k1p5) (EXLR8 v4 `pmul1x-f16`, K1.5 routed + K2.0 shared, quantized Q4/Q8 dense) + [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) (5L Qwen3 GQA + Markov rank-512 + confidence head, Rank 0 only).  
+**Method**: both versions served back to back on the same pair (`CTX=131072`, `--prompt-cache-gib 12`, greedy), `v1.3` from its release binary. Numbers are the mean of two runs of [`kimi/bench_kimi_server.py`](kimi/bench_kimi_server.py) per version; the server's `sha` of each output tells whether both versions generated the same text.
 
-### Long-Context Agent & Prefix-Cache Benchmarks (`v1.4` vs `v1.2/v1.3` vs `v1.1`, `CTX=131072`, `--prompt-cache-gib 12`)
+### 6-Test Suite (`kimi/bench_kimi_server.py`)
 
-Tested live on Hermes-style long agent prompts (`13.9K–15.2K` tokens: system prompt + skills catalog + tool schemas):
+| Benchmark | Prompt | `v1.3` Decode | **`v1.4` Decode** | Δ | Same output as `v1.3` | Quality |
+|---|---:|---:|---:|---:|:---:|---|
+| **1. Factual Prose (no-think)** | 56 tok | `23.6 tok/s` | **`23.5 tok/s`** | `−0.5%` | no (94 vs 147 tok) | Exact (`Paris`, `1591`) |
+| **2. Math & Reasoning (think)** | 139 tok | `27.2 tok/s` | **`27.9 tok/s`** | `+2.6%` | yes | Exact (`4 hours`, `360 km`) |
+| **3. Python Codegen (no-think)** | 55 tok | `33.3 tok/s` | **`35.8 tok/s`** | `+7.5%` | no | Complete `LRUCache` |
+| **4. Copy-Heavy Code Refactor** | 261 tok | `37.9 tok/s` | **`40.4 tok/s`** | `+6.6%` | yes | Complete `RingBuffer(Generic[T])` |
+| **5. 1.3K Dense MLA + Needle** | 1,283 tok | `22.2 tok/s` | **`23.7 tok/s`** | `+6.8%` | yes | Exact `ORION-7492-COBALT` |
+| **6. 4.25K DSA Sparse + Needle** | 4,249 tok | `23.2 tok/s` | **`24.4 tok/s`** | `+5.2%` | no (64 vs 65 tok) | Exact `HELIOS-9183-QUARTZ` |
+| Prefill, test 5 (1.3K) | 1,283 tok | `51–61 tok/s` | **`95.1–95.8 tok/s`** | `+56%` or more | | |
+| Prefill, test 6 (4.2K) | 4,249 tok | `89.5 tok/s` | **`139.4–140.0 tok/s`** | `+56%` | | |
 
-| Scenario | Prompt Tokens | Prefix Hit | `v1.1` TTFT / Prefill | `v1.2 / v1.3` TTFT / Prefill | **`v1.4` TTFT / Prefill** | **`v1.4` Decode** | Notes |
-|---|---:|---:|---:|---:|---:|---:|---|
-| **Cold Turn 1 (Long Agent Prompt)** | 15,244 *(v1.4)* / 13,859 | `0%` | `400.14 s` (`35.9 t/s`) | `164.36 s` (`84.3 t/s`) | **`129.81 s` (`117.4 t/s`, `3.27×` vs `v1.1`)** | **`27.5 tok/s`** | Metal 4 `matmul2d` Neural Accelerators + `gpu_rows=1024`; zero `PairLinkFailed` |
-| **Cached Turn 2+ (multi-turn)** | 15,287 | **`99.7%`** | `~390–400 s` (no cache) | `1.92 s` | **`1.839 s`** (`8,312 t/s` eff., **`~215×`** faster) | **`26.3 tok/s`** | Synchronized Rank 0 + Rank 1 KDA/MLA + DSpark ring snapshot restore |
-| **Fresh `/new` Session (same system+tools)** | 13,858 | **`99.8%`** | `~390–400 s` (no cache) | `0.95 s` compute TTFT | **`~0.9 s` compute TTFT** | **`27–28+ tok/s`** | Byte-identical system+tools prefix hits immediately across new sessions |
+Where the text is identical the speedup is per verify round: refactor `179 → 168 ms/round` (41 rounds each), reasoning `141 → 134 ms`, 1.3K needle `184 → 168 ms`.
 
-> [!NOTE]
-> **Why Turn 1 is slow in Hermes (and why Turn 2+ is `1.8 s`):** Even if you only type `"hello"`, Hermes injects `~13.9K` tokens of system instructions, `<available_skills>`, and 19 JSON tool schemas on Turn 1. With `v1.4`'s Metal 4 Neural Accelerator prefill (`117–121 tok/s`), cold Turn 1 drops to **`~118–130 s`** (down from `164 s` in `v1.2` and `400 s` in `v1.1`). From **Turn 2 onward** (and on every `/new` session), Kimi's TP=2 prefix cache reuses `99.7–99.8%` of that injected prompt, dropping TTFT to **`1.84 s` (`~215×` faster than `v1.1`)**. Short direct prompts without agent injection take only `1.5–4.0 s` even cold. See [Section 5](#5-optional-fast-cold-turn-1-for-hermes--agent-harnesses) below to optionally trim or pre-warm Turn 1.
+### Long Agent Prompt: Cold Turn 1 + Cached Turn 2 ([`kimi/bench_hermes_long.py`](kimi/bench_hermes_long.py))
 
-*5-Layer Metal 4 `matmul2d` Micro-Profile (`tf-k3-exlr8-check`, `v1.4` vs `v1.2`)*: `70× KDA qkvg (Q4)` **`1.78×`** (`29.00 → 16.33 ms`), `92× MoE dense` **`1.64×`** (`9.86 → 6.01 ms`), `92× routed_down` **`1.12×`** (`40.25 → 35.83 ms`), full local prefill normalized per 512 tokens **`+43.2%`** (`284.29 ms` at `rows=512` → `198.51 ms` at `rows=1024`). Numerical parity: MMA vs 1-row `cos = 0.999977`; 4L 8-node branching `Tree-KDA + Tree-MLA + Compaction + Non-contiguous Replay` vs linear verify: **`cos = 1.000000`, `max_abs = 0.0000` (bit-exact across every branch)**.
+A deterministic Hermes-style prompt (system prompt, skills catalog, 19 JSON tool schemas), Turn 1 cold, then Turn 2 on the cached prefix:
 
-### End-to-End 6-Test Suite (`kimi/bench_kimi_server.py`) — `v1.4` Decode & Prefill
+| Prompt | Turn | `v1.3` | **`v1.4`** |
+|---|---|---:|---:|
+| 15,313 tok | Turn 1 cold TTFT | `181.8 s` (`84.2 tok/s` prefill) | **`123.0 s` (`124.5 tok/s`)** |
+| 15,379 tok (`99.7%` cached) | Turn 2 TTFT | `2.33 s` | **`2.33 s`** |
+| 15,379 tok | Turn 2 decode | `19.9 tok/s` | **`19.7–20.1 tok/s`** |
+| 14,470 tok | Turn 1 cold TTFT | `172.1 s` (`84.1 tok/s`) | **`105.6 s` (`137.0 tok/s`)** |
+| 14,536 tok | Turn 2 decode (same text in both) | `19.3 tok/s` | **`20.7 tok/s`** |
 
-| Benchmark | Prompt | `v1.2 / v1.3` Prefill | **`v1.4` Prefill** | Output | `v1.0` Decode | `v1.2 / v1.3` Decode | **`v1.4` Decode** | Accepted / Drafted (`v1.4`) | Quality |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| **1. Factual Prose (no-think)** | 56 tok | `16.0 t/s` | `15.0 t/s` | 94 tok | `19.16 tok/s` | `18.1–22.1 tok/s` | **`23.83 tok/s`** (`42.0 ms/tok`) | `57 / 89` (`64.0%`, 37 rds) | Exact (`Paris`, `1591`, 3-sent prose) |
-| **2. Math & Reasoning (think)** | 139 tok | `37.2 t/s` | `27.9 t/s` | 220 tok | `21.98 tok/s` | `24.8–25.1 tok/s` | **`27.39–28.10 tok/s`** (`35.6 ms/tok`) | `162 / 239` (`67.8%`, 57 rds) | Exact (`4 hours`, `360 km`) |
-| **3. Python Codegen (no-think)** | 55 tok | `35.2 t/s` | `21.6 t/s` | 260 tok | `28.62 tok/s` | `31.6–32.9 tok/s` | **`32.37–33.99 tok/s`** (`29.4 ms/tok`) | `213 / 288` (`74.0%`, 46 rds) | Complete `LRUCache` + `Node` |
-| **4. Copy-Heavy Code Refactor** | 261 tok | `38.7 t/s` | `42.5 t/s` | 280 tok | `32.90 tok/s` | `35.1–36.2 tok/s` | **`38.16–38.59 tok/s`** *(peaks `42 t/s`)* | `238 / 265` (`89.8%`, 41 rds) | Complete `RingBuffer(Generic[T])` |
-| **5. 1.3K Dense MLA + Needle** | 1,283 tok | `65.9 t/s` | **`84.2 t/s`** | 21 tok | `14.67 tok/s` | `21.5–22.3 tok/s` | **`23.12 tok/s`** (`43.3 ms/tok`) | `17 / 30` (`56.7%`, 5 rds) | Exact `ORION-7492-COBALT` |
-| **6. 4.25K DSA Sparse + Needle** | 4,249 tok | `84.3 t/s` | **`120.8 t/s`** (`+43.3%`) | 65 tok | `16.99 tok/s` | `18.5–21.4 tok/s` | **`23.78 tok/s`** (`42.1 ms/tok`) | `45 / 66` (`68.2%`, 21 rds) | Exact `HELIOS-9183-QUARTZ` |
+Turn 1's answer is the same text in both versions. Hermes adds about 14K tokens of system prompt and tool schemas to Turn 1 even for "hello", so the cold prefill is what you wait for once per server boot; Turn 2 and new sessions with the same system prompt hit the prefix cache. See [Section 5](#5-optional-fast-cold-turn-1-for-hermes--agent-harnesses) to trim or pre-warm Turn 1.
 
-*Note*: On `tf-k3-pair-test`, the same Factual Prose prompt reaches **`26.31 tok/s`** adaptive (`AL=2.82`, up to `42.6 tok/s` on 7-token accepted blocks; fixed `D=7` `AL=2.97`, matching official Inferact Writing/Humanities acceptance lengths).
+### Verify-Window and Tree A/B (same `v1.4` build)
+
+| Setting | Prose | Reasoning | Codegen | Refactor | 1.3K | 4.2K DSA |
+|---|---:|---:|---:|---:|---:|---:|
+| **Window 8, tree below 2K ctx (default)** | **`23.5`** | **`27.9`** | **`35.8`** | **`40.4`** | **`23.7`** | **`24.4`** |
+| Window 8, tree at every length (`KIMI_TREE_MAX_CTX=0`) | `23.5` | `27.9` | `35.8` | `40.4` | `23.7` | `21.5` |
+| Window 8, linear only (`KIMI_TREE=0`) | `20.7–23.2` | `27.6–28.8` | `34.4` | `38.3` | `22.9–30.6`¹ | `24.3` |
+| Window 12 (`KIMI_VERIFY_WINDOW=12`) | `24.9` | `28.3` | `33.0` | `39.7` | `21.1` | `22.8` |
+| Window 16 (`KIMI_VERIFY_WINDOW=16`) | `24.8` | `28.4` | `32.9` | `40.5` | `19.6` | `22.3` |
+
+¹ 21-token answer; the client-side rate swings with when the first token lands. Server-side decode time was `0.87 s` in both runs.
+
+Wider windows lose on codegen (same text, `7.24 → 7.84 s`) because every row past 8 takes the 16-row dense MMA kernels, which cost about `1.7×` the 8-row ones (rank 0, 5 layers, Q4 KDA projections: `1.49 ms` at 8 rows, `2.51 ms` at 9, `2.63 ms` at 16). The window therefore stays at 8 by default; 9–16 remain available.
+
+### Exactness
+
+- `tf-k3-exlr8-check` (4 layers): a 16-node draft tree verified in one pass matches linear 16-row verification of each branch bit for bit (`cos = 1.000000`, `max_abs = 0`, branches A–E and the post-compaction follow-up); `q4_mma16` vs `q4_r8`: `cos = 0.999994`. The two new kernel changes in this release give the same check output as the previous build, number for number.
+- With the default settings, repeated runs gave the same output `sha` on every test (3 runs of the 6-test suite). With `KIMI_TREE=0` the prose test changed between runs (the adaptive chain width varies with timing).
+- Greedy output is not identical across verify shapes. Rows 1–2, 3–8 and 9–16 use different dense kernels whose sums round differently (`cos ≈ 0.99997`), so a near-tie token can flip when the tree, window or version changes. Against plain one-token-per-step decoding (`DRAFTER=none`, `--no-drafts`, `16.6–18.2 tok/s`) the `v1.4` default produces the same text on 4 of 6 tests (prose, reasoning, refactor, 1.3K needle), `v1.3` on 3 of 6; tree-at-every-length matches 5 of 6 but is `12%` slower on the 4.2K test, where the default's linear chains pick a different near-tie token. Every output answered correctly.
 
 ### Memory Footprint & Startup (`memguard.py` Verified, `CTX=131072`)
 
@@ -50,30 +72,36 @@ Tested live on Hermes-style long agent prompts (`13.9K–15.2K` tokens: system p
 
 ## Key Architecture & Metal Kernel Optimizations
 
-1. **Metal 4 `mpp::tensor_ops::matmul2d` Neural Accelerator Prefill + `gpu_rows = 1024` (`120.8 tok/s` Cold Prefill, `3.36×` vs `v1.1`) ([`exlr8_pmul1x.metal`](zig/kernels/metal/kimi/exlr8_pmul1x.metal), [`dense_q8.metal`](zig/kernels/metal/kimi/dense_q8.metal))**
-   - Upgraded MoE (`k3_exlr8_routed_gu_many<32>`, `k3_exlr8_routed_down_many<32>`, `k3_exlr8_shared_gu_many<64>`, `k3_exlr8_shared_down_many<64>`) AND Q4/Q8 dense (`k3_q8_slice_mma`, `k3_q4_slice_mma`) prefill kernels to Metal 4 `mpp::tensor_ops::matmul2d` (`<metal_tensor>`, `<MetalPerformancePrimitives/MetalPerformancePrimitives.h>`), inspired by [`kindlingai/tessera`](https://github.com/kindlingai/tessera).
-   - Bumped `gpu_rows` from `512` → `1024`, raising cold prefill from `84.3 → 117.4–120.8 tok/s` (`+43%` over `v1.2/v1.3`) with `cos = 0.999977` exact argmax parity.
-2. **Best-First Markov `SpecTree` + Metal Zero-Spill COW `Tree-KDA` + `Tree-MLA/Tree-DSA` ([`kda.metal`](zig/kernels/metal/kimi/kda.metal), [`mla.metal`](zig/kernels/metal/kimi/mla.metal), [`dspark.zig`](zig/src/families/kimi_k3/dspark.zig), [`kimi_exlr8_host.zig`](zig/src/native/kimi_exlr8_host.zig))**
-   - **Zero-Spill COW `Tree-KDA`**: 3-stage Metal kernel (`k3_kda_tree_qkv`, `k3_kda_tree_state` with 5-slot bank-conflict-free `s_cow[5][32][32]` = `20 KiB` TG memory across 512 TGs, `k3_kda_tree_out`) supporting arbitrary branching speculative trees and non-contiguous `kept_path` replay.
-   - **NoPE `Tree-MLA` + `Tree-DSA` + In-Place Compaction**: ancestor bitmask masking (`k3_mla_attend_tree`, `k3_dsa_scores_tree`) plus `k3_mla_compact` (~25 µs across 23 MLA layers) synchronized across Rank 0 and Rank 1 (`CmdKind.run_tree` / `advance_tree`). Verified **bit-exact (`cos = 1.000000`, `max_abs = 0.0000`)** against linear verification across every branch.
-   - **Best-First Markov `SpecTree` (+ Optional Pass-2 Beam)**: Confidence-calibrated best-first tree expansion automatically stays a deep linear chain (`D=7`) on confident code (`32–38.6 tok/s`, peaking `42 tok/s`) and branches on uncertain prose (`23.83 tok/s`, `+31.7%` vs `v1.2/v1.3`).
-3. **4-Row Single-Pass `K=1.5` Routed Verify + `extract_bits` ([`exlr8_pmul1x.metal`](zig/kernels/metal/kimi/exlr8_pmul1x.metal))**
-   - Replaced bit-shift bitfield extraction with single-instruction `extract_bits` and upgraded `k3_exlr8_routed_gu_v_part` / `k3_exlr8_routed_down_v` to process up to 4 rows per weight DRAM pass on hot shared experts and sibling tree nodes.
+**New in `v1.4`** (on top of the previous agent's tree drafting and Metal 4 prefill work, both finished and measured here):
+
+- **Shared K2 verify (Mac B critical path)**: `k3_exlr8_shared_gu_v_part_t` / `k3_exlr8_shared_down_v_part_t` stage each 128-wide block of the int16 activations in threadgroup memory once instead of re-reading them from device memory for every row in every simdgroup, and rows 9–16 run as a second group of threadgroups instead of a serial second pass. Rank 1, 5 layers, shared K2 time: `1.22 → 0.84 ms` at 4 rows, `2.32 → 1.33 ms` at 8, `3.10 → 1.79 ms` at 9, `4.61 → 2.41 ms` at 16. Rank 1's local forward at 8 rows: `9.46 → 8.89 ms`. Output unchanged bit for bit.
+- **Routed K1.5 verify, experts hit by 3+ rows**: same activation staging in `k3_exlr8_routed_gu_v_part` / `k3_exlr8_routed_down_v`. Rank 0 local forward, real routing, 8 rows: `8.74 → 8.45–8.53 ms`. Output unchanged bit for bit.
+- **Tree drafts only below 2K context** (`KIMI_TREE_MAX_CTX`, default `2048`): past the DSA top-2048 threshold the tree lost to linear chains (4.2K test `21.5` vs `24.4 tok/s`), so long contexts verify linear chains and short ones keep the tree.
+- **Verify window as a runtime option** (`KIMI_VERIFY_WINDOW`, default `8`, up to `16`), with the 9–16 entries of the TP=2 cost table rescaled from measured local forwards. Default 8 measured fastest (table above).
+
+1. **Metal 4 `mpp::tensor_ops::matmul2d` Prefill + `gpu_rows = 1024` ([`exlr8_pmul1x.metal`](zig/kernels/metal/kimi/exlr8_pmul1x.metal), [`dense_q8.metal`](zig/kernels/metal/kimi/dense_q8.metal))**
+   - MoE (`k3_exlr8_routed_gu_many<32>`, `k3_exlr8_routed_down_many<32>`, `k3_exlr8_shared_gu_many<64>`, `k3_exlr8_shared_down_many<64>`) and Q4/Q8 dense (`k3_q8_slice_mma`, `k3_q4_slice_mma`) prefill kernels use Metal 4 `mpp::tensor_ops::matmul2d`, an approach taken from [`kindlingai/tessera`](https://github.com/kindlingai/tessera).
+   - Cold prefill `84 → 125–140 tok/s` (measured above).
+2. **Tree speculative decoding: best-first Markov draft tree + copy-on-write `Tree-KDA` + `Tree-MLA/Tree-DSA` ([`kda.metal`](zig/kernels/metal/kimi/kda.metal), [`mla.metal`](zig/kernels/metal/kimi/mla.metal), [`dspark.zig`](zig/src/families/kimi_k3/dspark.zig), [`kimi_exlr8_host.zig`](zig/src/native/kimi_exlr8_host.zig))**
+   - `Tree-KDA`: 3-stage kernel (`k3_kda_tree_qkv`, `k3_kda_tree_state` with copy-on-write state slots in threadgroup memory, `k3_kda_tree_out`) for branching drafts and non-contiguous accepted paths.
+   - `Tree-MLA` / `Tree-DSA`: ancestor-mask attention (`k3_mla_attend_tree`, `k3_dsa_scores_tree`) plus in-place compaction (`k3_mla_compact`) kept in step on both ranks. Bit-exact against linear verification of every branch (Exactness above).
+   - Best-first expansion over DSpark's Markov + confidence heads; an optional second DSpark pass (`KIMI_BEAM_PASS2=1`) stays off by default.
+3. **Multi-row `K=1.5` routed verify**: `k3_exlr8_routed_gu_v_part` / `k3_exlr8_routed_down_v` decode each weight tile once for up to 4 rows that share an expert, with `extract_bits` state extraction.
 4. **Synchronized TP=2 Exact Prompt Prefix Caching + DSpark Ring Snapshots ([`kimi_exlr8_host.zig`](zig/src/native/kimi_exlr8_host.zig), [`dspark.zig`](zig/src/families/kimi_k3/dspark.zig))**
    - Added `snap_save` / `snap_restore` / `snap_drop` across Rank 0 and Rank 1, storing each rank's local `kda`, `mla`, `mla_idx` states plus Rank 0's `logits` and 5-layer DSpark sliding-window KV ring (`Dspark.Snap`) with **zero RDMA transfer of snapshot bytes**.
-   - Wired `prompt_cache.Store` (`chunk = 1024`, `warm = .on`, `repeat_min = 1`, `--prompt-cache-gib 12`), dropping Turn 2+ and fresh `/new` session TTFT to **`0.9–1.84 s`** (`99.7–99.8%` hit rate).
-3. **Long-Prefill Stability Fix (`PairLinkFailed` / `503` Eliminated) ([`exlr8_model.zig`](zig/src/families/kimi_k3/exlr8_model.zig), [`pair_rows.zig`](zig/src/core/pair_rows.zig))**
+   - Wired `prompt_cache.Store` (`warm = .on`, `repeat_min = 1`, `--prompt-cache-gib 12`): Turn 2 on a 14.5–15.4K-token agent prompt starts in `2.2–2.3 s` with `99.7%` of the prompt cached (measured above).
+5. **Long-Prefill Stability Fix (`PairLinkFailed` / `503` Eliminated) ([`exlr8_model.zig`](zig/src/families/kimi_k3/exlr8_model.zig), [`pair_rows.zig`](zig/src/core/pair_rows.zig))**
    - Fixed `lm_head` relay spin-wait predicate (`sc.rows <= 16` instead of `head_rows <= 16`) so prefill chunks never hit the GPU spin-wait timeout (`K3_PAIR_GAVE_UP`), raised RDMA pair timeouts to `30 s`, added dynamic `chunk_layers` (`96` for decode/verify, `12` for prefill), switched prefill routing to `routeTopkFast`, and raised max `--context` to `1048576`.
-4. **Asymmetric `512 GB + 256 GB` Expert-Half Sharding (`16/24` vs `8/24` + Shared)**  
+6. **Asymmetric `512 GB + 256 GB` Expert-Half Sharding (`16/24` vs `8/24` + Shared)**  
    Automatically detects each Mac's unified memory: Mac A (512 GB) holds `16/24` routed expert halves (`318.6 GiB`), while Mac B (256 GB) holds `8/24` routed halves plus the `48`-half K2.0 shared expert (`163.0 GiB`). Both Macs balance within `< 3 ms` across `rows = 1..8` while keeping `~71–149 GiB` reclaimable on Mac B and `~173–305 GiB` reclaimable on Mac A at `128K` context.
-5. **AttnRes Pre-Layer Tap Fix + Q8 DSpark Backbone ([`norms.metal`](zig/kernels/metal/kimi/norms.metal), [`dspark.zig`](zig/src/families/kimi_k3/dspark.zig))**
+7. **AttnRes Pre-Layer Tap Fix + Q8 DSpark Backbone ([`norms.metal`](zig/kernels/metal/kimi/norms.metal), [`dspark.zig`](zig/src/families/kimi_k3/dspark.zig))**
    - Kimi K3.1 uses block `AttnRes` (`attn_res_block_size = 12`). `k3_res_norm_tap` (`KIMI_TAP_MODE=2`) taps the true AttnRes hidden state `h` entering layers `[76, 80, 84, 88, 92]`.
    - Upgraded the 5-layer Qwen3 DSpark backbone from Q4 to **Q8** (`+0.96 GiB`, `3.22 GiB` total with local Q4 `lm_head`), lifting Factual Prose acceptance length from `2.35` (`v1.0`) to **`2.97`** (`D=7`) / **`2.82`** adaptive.
    - Runs 100% locally on Mac A (zero TB5 syncs during drafting) via a single-encoder fused `absorb + propose` pass with explicit `MTLBarrierScopeBuffers` synchronization and keyed Gumbel-Max sampling support.
-6. **Per-Block `int16 × uint10 -> int32 imad` EXLR8 Decode + Templated `NR=2/4/8` Shared K2 + Hardware-MMA Q4/Q8 Verify ([`exlr8_pmul1x.metal`](zig/kernels/metal/kimi/exlr8_pmul1x.metal), [`dense_q8.metal`](zig/kernels/metal/kimi/dense_q8.metal))**
+8. **Per-Block `int16 × uint10 -> int32 imad` EXLR8 Decode + Templated `NR=2/4/8` Shared K2 + Hardware-MMA Q4/Q8 Verify ([`exlr8_pmul1x.metal`](zig/kernels/metal/kimi/exlr8_pmul1x.metal), [`dense_q8.metal`](zig/kernels/metal/kimi/dense_q8.metal))**
    - Per-128-block `int16` rotated activations + native `int32` `imad` accumulation boosts routed `K=1.5` decode throughput `368 → 421 GB/s` and shared `K=2.0` `361 → 391 GB/s`.
    - Compile-time templated `NR = 2, 4, 8` register-only shared K2 kernels cut Mac B `rows = 2..8` verify latency by `8–27 ms`; software-pipelined `k3_q4_*_mma8` / `k3_q8_rows_mma8` accelerate dense QKV/O/lm_head verify.
-7. **Full DSA Sparse Top-2048 Indexer (`> 2048` Context)**
+9. **Full DSA Sparse Top-2048 Indexer (`> 2048` Context)**
    - Exact Kimi K3.1 DeepSeek Sparse Attention (`k3_dsa_key`, `k3_dsa_scores`, `k3_dsa_topk`, `k3_mla_attend_sparse`, `k3_mla_merge_sparse`) verified end-to-end through `13,906+` tokens.
 
 ---
@@ -126,11 +154,14 @@ Or pass `--build` to `oneshot-kimi.sh`:
 - `CTX=131072`: Context window (default `131072`; DSA sparse activates above `2048`; supports up to `1048576` — note `131072` uses only `4.3 GiB` KV cache per rank on 256 GB Mac B).
 - `PROMPT_CACHE_GIB=12`: Per-rank prefix-cache snapshot budget in GiB (`0` disables caching; default `12`, lazy-allocated).
 - `MIN_GB_A=40` / `MIN_GB_B=25`: `memguard.py` reclaimable-memory floor on Mac A / Mac B (`25 GiB` on Mac B safely accommodates all 896 experts wiring during long prefills).
-- `KIMI_TREE=1` *(default)*: Enables Best-First Markov `SpecTree` + Zero-Spill COW `Tree-KDA` + `Tree-MLA/Tree-DSA` (`KIMI_TREE=0` reverts to linear chain drafting).
+- `KIMI_TREE=1` *(default)*: tree drafts (best-first Markov tree + `Tree-KDA` + `Tree-MLA/Tree-DSA`); `KIMI_TREE=0` drafts linear chains only.
+- `KIMI_TREE_MAX_CTX=2048` *(default)*: use the tree only while the context is shorter than this; longer contexts draft linear chains. `0` keeps the tree at every length.
+- `KIMI_VERIFY_WINDOW=8` *(default)*: rows verified per round (`2..16`). Above 8 the dense kernels switch to 16-row MMA and codegen got slower in our A/B, so leave it at 8 unless you measure otherwise.
 - `KIMI_BEAM_PASS2=0` *(default)*: Set `KIMI_BEAM_PASS2=1` to run an optional 2nd 5-layer contextual DSpark pass on the `#2` root branch when top-1 confidence `< KIMI_BEAM_THRESH_PCT` (default `68`).
 - `KIMI_DSPARK_Q4=1`: Drop the 5-layer DSpark backbone from default Q8 (`3.22 GiB`) to Q4 (`2.26 GiB`) to save ~1 GiB RAM at lower prose acceptance.
 - `KIMI_DSPARK_LM_Q8=1`: Upgrade DSpark's local `lm_head` from Q4 to Q8 (`+0.54 GiB`).
 - `DRAFTER=none`: Disable DSpark and run with context-copy drafting only.
+- Benchmarks: [`kimi/bench_kimi_server.py`](kimi/bench_kimi_server.py) (6-test suite) and [`kimi/bench_hermes_long.py`](kimi/bench_hermes_long.py) (~15.2K-token agent prompt, cold Turn 1 + cached Turn 2; `--salt` keeps Turn 1 cold across runs).
 - **OpenAI / Agent Clients (e.g., Hermes)**: Point your client at `http://<MAC_A_IP>:8050/v1`, model `kimi-k3.1-pro`, `reasoning_effort` in `["max", "high", "medium", "low", "none"]` (avoid `xhigh`), and keep system prompts + tool schemas deterministic across sessions so `/new` hits **99.8% prefix cache** (`~1–3 s` TTFT). If launching from a 3rd controller host over SSH, run `run_kimi_pair.sh` inside a persistent `tmux` session so macOS Local Network / TB5 RDMA session permissions stay active.
 
 ### 5. Optional: Fast Cold Turn 1 for Hermes & Agent Harnesses
@@ -156,4 +187,11 @@ Turn 1 in Hermes is only slow (`~164 s` at `84.3 tok/s`) because Hermes injects 
 ---
 
 ## Credits & License
-Built on top of [TensorFold](README-TensorFold.md) (Apache-2.0; see [`LICENSE`](LICENSE), [`NOTICE`](NOTICE), and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)). Model weights belong to Moonshot AI / KindlingAI (`kindlingai/Kimi-K3.1-Pro-exlr8-k1p5`) and Inferact (`Inferact/Kimi-K3.1-Pro-DSpark`).
+
+- **[TensorFold](README-TensorFold.md)** (Apache-2.0; see [`LICENSE`](LICENSE), [`NOTICE`](NOTICE), [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)): the native Metal engine, EXLR8 projection schedule, pair/MCDMA fabric and serving stack this recipe is built on.
+- **Moonshot AI**: the Kimi K3.1 Pro model and architecture (KDA, MLA/DSA, AttnRes, SiTU).
+- **Kindling AI**: the EXLR8 v4 `pmul1x-f16` quantization and the [`kindlingai/Kimi-K3.1-Pro-exlr8-k1p5`](https://huggingface.co/kindlingai/Kimi-K3.1-Pro-exlr8-k1p5) checkpoint, the `kindlingai/exlr8` reference decoder, and [`kindlingai/tessera`](https://github.com/kindlingai/tessera), whose Metal 4 `matmul2d` approach the prefill kernels follow.
+- **Inferact**: the [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) drafter (DSpark block drafting, Markov and confidence heads).
+- **ExLlamaV3 / EXL3**: the trellis + Hadamard quantization family EXLR8 descends from.
+- **Gemini (Google)** and **Claude (Anthropic)** coding agents: `v1.4`'s tree drafting, Tree-KDA/MLA/DSA, Metal 4 prefill and 16-row verify kernels were written in an earlier agent session (Gemini, then Claude); a later Claude session finished the runtime window option, the shared/routed verify activation staging, the long-context tree limit, and the measurements in this README.
+- Model weights belong to their owners: Moonshot AI / Kindling AI (`kindlingai/Kimi-K3.1-Pro-exlr8-k1p5`) and Inferact (`Inferact/Kimi-K3.1-Pro-DSpark`).
