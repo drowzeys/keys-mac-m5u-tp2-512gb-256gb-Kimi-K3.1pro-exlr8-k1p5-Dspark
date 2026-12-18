@@ -4,6 +4,8 @@
 
 Prebuilt macOS ARM64 binaries (`tensorfold-native` **1.4.0**, `tf-k3-pair-test`, `tf-k3-exlr8-check`) for the latest published release are attached to [Releases](https://github.com/drowzeys/keys-mac-m5u-tp2-512gb-256gb-Kimi-K3.1pro-exlr8-k1p5-Dspark/releases), so you can serve without installing Zig or Xcode.
 
+**Keys abliteration add-on** (optional): gated overlay [`drowzeys/keys-kimi-k3.1pro-unleashed-diablo-add-on`](https://huggingface.co/drowzeys/keys-kimi-k3.1pro-unleashed-diablo-add-on) — L10–70 `self_attn.o_proj` only; k1p5 experts stay this pack. See **[ABLIT.md](ABLIT.md)**.
+
 ---
 
 ## Live OpenAI API Server Benchmarks (`v1.4` vs `v1.3`, 93 Layers, Asymmetric `512 GB + 256 GB` TP=2)
